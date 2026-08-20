@@ -3,6 +3,8 @@
 > 本文面向 **KnowEdge 核心/产品开发人员**与 **SDK 集成开发人员**，用于说明如何注入 LLM、VLM、Embedding 与 DbClient，并完成建树、向量索引和问答集成。
 >
 
+> **当前实现基线（2026-08-20）**：`know-edge==0.2.0`，代码提交 `e87425ff`。本次只校正与当前冻结接口冲突的内容：Build/Query 不再接收 `scope`，租户隔离由 tenant-bound `DbClient` 负责；数据库契约为四个逻辑数据集的一次原子发布。
+
 **怎么读这份文档**：先看[一、端到端总览](#一端到端总览)跑通一个完整流程；需要实现适配器、注入实例时看[三、注册扩展](#三注册扩展)；需要查某个接口的入参/输出细节时看对应的四（build）/五（query）/六（任务运行时）；错误处理统一在[八、错误模型](#八错误模型)。
 
 术语约定：
@@ -21,7 +23,9 @@
 一个完整的集成示例：初始化 client → 异步建树并写入存储 Provider → 从任务事件读取进度与日志 → 取树问答。
 
 ```python
-from know_edge.sdk import ClientConfig, KnowEdgeClient, OutputMode
+from pathlib import Path
+
+from know_edge.sdk import ClientConfig, KnowEdgeClient, OutputMode, TaskCancelledError
 
 client = KnowEdgeClient(
     ClientConfig(
@@ -29,16 +33,14 @@ client = KnowEdgeClient(
         # 凭据、endpoint、连接池均由实例自身持有。
         chat_client=injected_chat_client,
         embedding_client=injected_embedding_client,
-        # DB 注入：下游实现 DbClient（5 个标准 DB 原语），build/query 共用；
-        # 字段塑形/scope 过滤/查询构造全在 KnowEdge 内部 DbTreeStore。
-        db_client=injected_db_client,
-        # 持久对象存储：下游实现 FileSystem（OBS/S3/本地），处理持久 source/导出物/图片
-        file_system=injected_file_system,
-        # 扫描件 PDF 建树视觉能力（条件必填）：下游适配器示例见 十
-        vision_client=injected_vision_client,   # TOC 视觉抽取/问答视觉（文本级）
-        vlm_client=injected_vlm_client,         # 页面 VLM 识别（block 级）
+        # DB 注入：下游实现五个 DbClient 方法并在实例上绑定租户；build/query 共用。
+        db_client=tenant_bound_db_client,
+        # 持久对象存储：下游实现 FsClient（OBS/S3/本地）。
+        fs_client=injected_file_system,
+        # Omni 扫描件提取：用户部署的版面识别模型，输出带坐标的 block 列表。
+        vlm_client=injected_vlm_client,
         # task-scoped 临时数据缓存；不传则用内置 MemoryCache
-        cache_system=None,
+        cache_client=None,
     )
 )
 
@@ -54,7 +56,6 @@ build_task = client.submit_build(
     doc_id="7f3c1a2e-8b4d-4e1f-9c2a-3b5d6e7f8a9b",
     tree_mode="pro",
     output_json="reports/WALMART_2024Q1_10Q.tree.json",
-    scope={"workspace_id": "ws-tenant-a", "owner_id": "user-001"},
     run_callback=observability_callback,
 )
 
@@ -76,7 +77,6 @@ doc_id = build_result.doc_id
 query_task = client.submit_query(
     question="2024年第一季度沃尔玛总营收是多少？同比增长多少？",
     document_ids=[doc_id],
-    scope={"workspace_id": "ws-tenant-a", "owner_id": "user-001"},
     output=OutputMode.ANSWER,
     policy="precise",
     run_callback=observability_callback,
@@ -127,7 +127,6 @@ build_result = client.build(
     input_bytes=Path("/data/reports/WALMART_2024Q1_10Q.pdf").read_bytes(),
     input_name="WALMART_2024Q1_10Q.pdf",
     tree_mode="pro",
-    scope={"workspace_id": "ws-tenant-a", "owner_id": "user-001"},
 )
 
 result = client.query(
@@ -186,7 +185,7 @@ KnowEdge 对外保留 build/query 两个同步业务接口，并新增对应的�
 | 纯逻辑核心 | 内存数据结构、树算法、检索/推理状态转换、结果校验 | 网络、数据库、文件系统、任务线程、REST/MCP/WebUI |
 | 共享 runtime | 驱动 core、调用注入端口、任务状态、取消、重试、事件、DB 写读编排 | 固化具体供应商、具体数据库或产品路由 |
 | SDK | 参数校验、实例注入、TaskHandle、DTO 映射 | 形成独有业务算法或成为 KnowEdge 产品的必经入口 |
-| 模型适配器 / DbClient | 调具体 LLM/VLM/Embedding；DbClient 转发 DB 原语 | 把供应商/DB 业务细节泄漏进 core；DbClient 不塑形 body、不构造 query |
+| 模型适配器 / DbClient | 调具体模型；DbClient 翻译中立记录/query/action、绑定租户并映射物理存储 | 把供应商或物理数据库细节泄漏进 core |
 | 产品编排层 | 组合 runtime 与 KnowEdge 自有适配器 | 调用对外 SDK 或复制一套建树/答题逻辑 |
 
 SDK 交付物在物理包上包含其依赖的 core/runtime；SDK 集成开发仅需面向 know_edge.sdk 公共接口。
@@ -201,10 +200,10 @@ SDK 交付物在物理包上包含其依赖的 core/runtime；SDK 集成开发�
 |---|---|
 | Python | ≥ 3.11 |
 | KnowEdge SDK | 安装对外交付的 SDK 包 |
-| Chat | SDK 集成方实现并注入 ChatClient |
-| VLM | 按需注入 vision_client（TOC 视觉抽取/问答视觉，文本级）与 vlm_client（页面 VLM 识别，block 级）；扫描件/视觉建树未注入时提交阶段报错 |
+| Chat | SDK 集成方实现并注入 ChatClient；统一承载文本、结构化输出、工具调用与多模态 chat |
+| VLM | 按需注入 `vlm_client`，连接用户部署的 Omni 扫描件版面识别模型（整页→block 列表） |
 | Embedding | SDK 集成方实现并注入 EmbeddingClient；SDK Build 必需 |
-| DB | SDK 集成方实现并注入 DbClient（5 个标准 DB 原语）；建树写三个逻辑数据集、问答取树，build/query 共用 |
+| DB | SDK 集成方实现并注入 DbClient（5 个标准方法）；建树原子发布四个逻辑数据集，build/query 共用 |
 
 ### 1. 实现 SDK 端口协议
 
@@ -214,17 +213,15 @@ SDK 提供稳定的 `Protocol`、请求/响应 DTO、任务运行时和业务入
 
 | SDK 接口 | 必要性 | 注入位置 | 集成实现职责 |
 |---|---|---|---|
-| ChatClient | 必须 | ClientConfig.chat_client | 文本、结构化输出和工具调用 |
+| ChatClient | 必须 | ClientConfig.chat_client | 文本、结构化输出、工具调用与多模态 chat；通过 `image_inputs` 和 `request_kind` 区分职责 |
 | EmbeddingClient | 必须 | ClientConfig.embedding_client | Build 阶段生成向量；不得静默跳过 |
-| DbClient | 必须 | ClientConfig.db_client | 5 个标准 DB 原语（index/get/search/bulk/delete_by_query）；build/query 共用，零 KnowEdge 依赖 |
-| FileSystem | 必须 | ClientConfig.file_system | 持久对象存储接口（read_bytes/write_bytes/list/exists/delete），可实现为 OBS、S3、本地目录或其他持久存储。持久 source、最终导出物、durable checkpoint、持久图片与显式 debug artifact 必经 FS；任务临时数据走 CacheSystem。未注入在提交阶段报错 |
-| ChatClient（视觉） | 条件必填 | ClientConfig.vision_client | TOC 视觉抽取 + agentic 问答视觉（一次 vision chat→文本，文本级）；扫描件/视觉分支未注入时提交阶段报错 |
-| VlmPageRecognizer | 条件必填 | ClientConfig.vlm_client | 扫描件页面 VLM 识别（整页→block 列表，block 级）；与 vision_client 形状不同构不共用；扫描件页面识别分支未注入时提交阶段报错。示例实现 ApplicationVlmRecognizer（见 10.1） |
+| DbClient | 必须 | ClientConfig.db_client | 5 个数据库中立方法（index/get/search/bulk/delete_by_query）；调用方负责物理映射和租户隔离 |
+| FsClient | 必须 | ClientConfig.fs_client | 持久对象接口（read_bytes/write_bytes/list/exists/delete）；原始 `input_bytes` 不会自动写入 FS |
+| VlmPageRecognizer | 条件必填 | ClientConfig.vlm_client | Omni 扫描件页面版面识别（整页→带坐标的 block 列表）；与 ChatClient 的文本响应形状不同构。示例实现见 10.1 |
+| CacheClient | 可选 | ClientConfig.cache_client | task-scoped 临时数据；不传时使用内置 MemoryCache |
 | RunCallback | 可选 | 每次 build/query 调用 | 推送进度、日志和摘要 |
 
 这些接口使用结构化子类型：具体类只要满足 Protocol 即可注入，不强制继承。下面显式继承 Protocol，主要用于提高 IDE 导航和静态类型检查的可读性。
-
-`ClientConfig.task_executor` 是预留的高级扩展点，其外部 Protocol 尚未在本文冻结，不属于首轮 SDK 集成实现清单，也不构成当前版本的稳定兼容性承诺。当前集成必须使用默认值 `None`，由 SDK 创建本地执行器；待调度边界正式确定后再补充自定义执行器契约。
 
 ### 2. 创建适配器实例并初始化 KnowEdgeClient
 
@@ -248,11 +245,10 @@ client = KnowEdgeClient(
         chat_client=injected_chat_client,
         embedding_client=injected_embedding_client,
         db_client=injected_db_client,
-        # 按输入需要添加：
-        # vision_client=injected_vision_client,   # TOC 视觉抽取/问答视觉（条件必填）
-        # vlm_client=injected_vlm_client,          # 页面 VLM 识别（条件必填）
-        file_system=injected_file_system,           # 持久对象存储（必需，此处示例省略）
-        # cache_system=None,                      # 不传则用内置 MemoryCache
+        # 按需添加用户部署的 Omni 扫描件版面识别模型。
+        # vlm_client=injected_vlm_client,
+        fs_client=injected_file_system,
+        # cache_client=None,  # 不传则用内置 MemoryCache
     )
 )
 ```
@@ -265,7 +261,6 @@ SDK 不读取调用方的模型或数据库凭据，不从环境变量推断外�
 task = client.submit_build(
     input_bytes=Path("/abs/report.pdf").read_bytes(),
     input_name="report.pdf",
-    scope={"workspace_id": "workspace-a"},
 )
 result = task.result()
 
@@ -273,7 +268,7 @@ print(result.doc_id, result.status)
 print(len(result.sections or []), len(result.chunks or []))
 ```
 
-SDK Build 固定 `build_vectors=True`：必须生成向量并通过 `DbClient` 完成三数据集发布。`chat_client`/`embedding_client`/`db_client`/`file_system` 均为 SDK 必需依赖，缺少任一在提交阶段直接报错、不创建降级成功结果。
+SDK Build 固定 `build_vectors=True`：必须生成向量并通过一次 `DbClient.bulk()` 原子发布四个逻辑数据集。`chat_client`/`embedding_client`/`db_client`/`fs_client` 均为 SDK 必需依赖，缺少任一在构造或执行阶段报错、不创建降级成功结果。
 
 ### 4. 建树任务控制
 
@@ -394,7 +389,7 @@ result = task.result()
 logger.info("task_id=%s terminal_status=%s", task.task_id, result.status)
 ```
 
-`cancel()` 只提交协作式取消请求，不阻塞等待清理完成；应继续调用 `result()` / `aresult()` 或消费事件流以确认最终状态。重复取消是安全的，首次被 runtime 接受后返回 `True`，任务进入终态后返回 `False`。不提供 pause/resume。
+`cancel()` 只提交协作式取消请求，不阻塞等待清理完成；应继续调用 `result()` / `aresult()` 或消费事件流以确认最终状态。请求被接受返回 `True`；任务已终态、已在 cancelling，或 Build 已进入不可取消的 commit 区段时返回 `False`。不提供 pause/resume。
 
 #### 4.4 使用 asyncio 监听进度
 
@@ -443,7 +438,6 @@ logger = logging.getLogger("know_edge.query")
 query_task = client.submit_query(
     question="本季度营收同比增长是多少？",
     document_ids=[result.doc_id],
-    scope={"workspace_id": "workspace-a"},
     output=OutputMode.ANSWER,
 )
 
@@ -468,7 +462,6 @@ print(query_result.citations)
 candidates = client.query(
     question="本季度营收同比增长是多少？",
     document_ids=[result.doc_id],
-    scope={"workspace_id": "workspace-a"},
     output=OutputMode.CANDIDATE,
 )
 ```
@@ -488,15 +481,14 @@ Query 复用已注入的 `chat_client` 与 `db_client`。当前检索策略不�
 ### 3.2 ClientConfig
 
 ```python
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ClientConfig:
     chat_client: ChatClient
     embedding_client: EmbeddingClient
     db_client: DbClient
-    file_system: FileSystem
-    vision_client: ChatClient | None = None
+    fs_client: FsClient
     vlm_client: VlmPageRecognizer | None = None
-    cache_system: CacheSystem | None = None
+    cache_client: CacheClient | None = None
     max_workers: int = 4
     max_retained_tasks: int = 1_000
     max_model_concurrency: int = 4
@@ -504,24 +496,23 @@ class ClientConfig:
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
-| chat_client | 是 | 调用方注入的文本、结构化输出与工具调用实例；TOC 推断、层级摘要等 LLM 阶段必需。未注入在提交阶段报错，不静默跳过 |
+| chat_client | 是 | 调用方注入的统一 Chat 实例，承载文本、结构化输出、工具调用及多模态 chat；TOC 视觉抽取通过 `image_inputs` 与 `request_kind="vision_extraction"` 路由。未注入在提交阶段报错，不静默跳过 |
 | embedding_client | 是 | 调用方注入的 Embedding 实例；SDK Build 固定 `build_vectors=True`，强制生成向量。不得静默跳过；未注入在提交阶段报错，不创建降级成功结果 |
-| db_client | 是 | 下游实现的 DB 原语 Protocol（见 3.5），5 个方法：index/get/search/bulk/delete_by_query。Build 必须通过它完成三数据集发布，问答主路径从 DB 取整树。未注入在提交阶段报错。零 KnowEdge 依赖 |
-| file_system | 是 | 持久对象存储接口 `FileSystem`（见 3.6），5 个方法：read_bytes/write_bytes/list/exists/delete。可实现为 OBS、S3、本地目录或其他持久存储。处理持久 source、最终导出物、durable checkpoint、持久图片与显式 debug artifact；任务临时数据走 `cache_system`。未注入在提交阶段报错 |
-| vision_client | 条件必填 | 独立 VLM 实例（`ChatClient`），覆盖 agentic 问答视觉 + 扫描件 TOC 视觉抽取（一次 vision chat→文本，文本级）。视觉分支未注入时提交阶段报错，不回退到 chat_client、不静默降级 |
-| vlm_client | 条件必填 | 扫描件**页面 VLM 识别**实例（`VlmPageRecognizer`，见 3.3），整页→block 列表（block 级），输出带坐标的结构化 block。与 `vision_client` 形状不同构、不共用；扫描件页面识别分支未注入时提交阶段报错。示例实现为 `ApplicationVlmRecognizer`（见 10.1） |
-| cache_system | 否 | 瞬态字节缓存 `CacheSystem`（见 3.6），6 个方法：get/put/list/exists/delete/delete_prefix。只承载 task-scoped staging；普通用户不需实现，未注入时 SDK 使用内置 `MemoryCache`。内部阶段在数据消费完后立即释放；attempt 终态只做异常/取消/遗漏的兜底清理；不提供跨进程恢复或持久事实语义 |
+| db_client | 是 | 数据库中立的 `DbClient`（见 3.5），5 个方法全部保留。Build 通过一次 `bulk()` 原子发布四个逻辑数据集；调用方负责物理映射和租户隔离 |
+| fs_client | 是 | 持久对象接口 `FsClient`（见 3.6），5 个方法：read_bytes/write_bytes/list/exists/delete。原始输入不会自动持久化；显式 `output_json` 和 debug artifact 才写入 FS |
+| vlm_client | 条件必填 | Omni 扫描件**页面版面识别**实例（`VlmPageRecognizer`，见 3.3），连接用户部署模型并把整页转换为带坐标的结构化 block。它不是普通多模态 chat，与 `ChatClient` 的响应形状不同构。示例实现见 10.1 |
+| cache_client | 否 | 瞬态字节缓存 `CacheClient`（见 3.6），6 个方法。未注入时使用内置 `MemoryCache`，不提供跨进程恢复或持久事实语义 |
 | max_workers | 否 | 本地任务运行时线程池上限，默认 4。必须为正整数 |
 | max_retained_tasks | 否 | 内存中保留的任务快照上限，默认 1_000。必须为正整数 |
 | max_model_concurrency | 否 | 模型调用并发上限，默认 4。必须为正整数 |
 
-> ClientConfig 保存可跨任务复用的实例。调用方负责确认这些实例能否并发复用；SDK 不复制、不序列化、不读取其私有成员。`chat_client`/`embedding_client`/`db_client`/`file_system` 为必需依赖，任一为 `None` 在构造时即抛 `ValueError`。
+> ClientConfig 保存可跨任务复用的实例。调用方负责确认这些实例能否并发复用；SDK 不复制、不序列化、不读取其私有成员。`chat_client`/`embedding_client`/`db_client`/`fs_client` 为必需依赖，任一为 `None` 在构造时即抛 `ValueError`。
 >
 > 注入实例默认由调用方持有生命周期。关闭 KnowEdgeClient 只关闭 SDK 内部的任务运行时，不会关闭外部共享的模型、DB、FS 或连接池实例。
 >
-> ClientConfig **不暴露**任务执行器、物理索引名（`trees_index`/`sections_index`/`chunks_index`）、`cache_dir`/`image_storage` 路径、`omni` 扫描件子配置，也不暴露 capabilities/preflight 体系——逻辑数据集名由 SDK 内部固定（见 §7），能力校验在执行期做、不前置 preflight。
+> ClientConfig **不暴露**任务执行器、物理索引名、租户字段映射、`cache_dir`/`image_storage` 路径或 `omni` 扫描件内部子配置。逻辑数据集名由 SDK 固定，物理拓扑与租户绑定由 `DbClient` 实现负责。
 
-扫描件 PDF 建树所需的视觉能力分两个注入点：**页面 VLM 识别**走 `vlm_client`（`VlmPageRecognizer`，block 级）；**TOC 视觉抽取 + agentic 问答视觉**走 `vision_client`（`ChatClient`，文本级）。两者均为条件必填：对应分支未注入时提交阶段报错，不回退到 `chat_client`、不静默降级。下游适配器示例见[十、VLM 访问下游适配器示例](#十vlm-访问下游适配器示例)。
+普通多模态 LLM 调用统一走 `chat_client`；同一适配器可依据 `ChatRequest.request_kind` 在内部路由到不同模型或 endpoint。`vlm_client` 仅用于 Omni 扫描件页面版面识别，输出 block 列表，不承担 TOC/问答的普通 vision chat。
 
 ### 3.3 Protocol 契约定义
 
@@ -552,8 +543,8 @@ class VlmPageRecognizer(Protocol):
     """扫描件整页 VLM 识别（block 级）。下游实现并注入为 ``vlm_client``。
 
     不暴露 OmniExtractor / MinerU / VLMClient 任何内部接口——下游怎么实现是下游的事。
-    页面 VLM 识别输出带坐标的 block 列表，与 TOC 视觉抽取（文本级，走 ``vision_client``）
-    形状不同构，故分用两个注入点，不共用一个实例。
+    页面 VLM 识别输出带坐标的 block 列表，与 ChatClient 的多模态文本响应形状不同构，
+    故保留独立注入点，不共用一个实例。
     """
 
     def recognize_page(
@@ -580,6 +571,7 @@ class VlmPageRecognizer(Protocol):
         block_type: text/title/table/equation/image/chart/code/seal。
         image/chart 类可返回空串。失败返回空串，不抛。
         """
+
 ```
 
 `VlmPageRecognizer` 各方法返回的 block 字段含义：
@@ -595,13 +587,13 @@ class VlmPageRecognizer(Protocol):
 
 > **思考模式冻结**：`ChatRequest.thinking` 固定为 `"disabled"`（`Literal["disabled"]`，构造时强制校验，非 `"disabled"` 直接抛 `ValueError`）。SDK **不提供开启思考模式的开关**。集成方适配器必须把它映射成模型服务对应的关闭参数，如 `enable_thinking=false`、`reasoning_effort=none` 等——具体参数名由各 provider 决定，但语义必须是"不产出/不保留思考内容"。`ChatResponse` 也不携带思考字段：原始供应商的思考内容、签名和凭据不进入公共 DTO 或任务事件。
 
-ChatRequest/ChatResponse 由 SDK 提供，覆盖普通文本、结构化输出、视觉输入和原生工具调用。vision_client 与 chat_client 使用同一归一化协议，但可以是两个完全不同的实例、模型和 endpoint。**适配器由下游自行实现**（见 3.4 示例），SDK 不提供任何内置 adapter——Protocol 是公共契约，OpenAI-compatible 适配只是示例形态，不是 SDK 自带。
+ChatRequest/ChatResponse 由 SDK 提供，覆盖普通文本、结构化输出、视觉输入和原生工具调用。所有这些请求都通过同一个 `chat_client` 进入；适配器可依据 `request_kind` 在内部选择不同模型或 endpoint。**适配器由下游自行实现**（见 3.4 示例），SDK 不提供任何内置 adapter——Protocol 是公共契约，OpenAI-compatible 适配只是示例形态，不是 SDK 自带。
 
-Provider 的 `model_id` 是显式契约。`chat_client` / `embedding_client` / `db_client` / `file_system` 均**必需**：任一未注入在提交阶段直接报错，不创建降级成功结果（见 3.2/4.1/4.3）。注入了的实例要求其 `model_id` 真实可用，SDK 不据模型名或 endpoint 推测实例行为，也不靠一次线上调用"试出来"后静默降级。
+`EmbeddingClient.model_id` 与 `ChatResponse.model_id` 是显式契约。`chat_client` / `embedding_client` / `db_client` / `fs_client` 均**必需**；DbClient 和 FsClient 不要求提供 `model_id`。
 
 ChatRequest 的稳定字段包括 messages、image_inputs、tools、tool_choice、response_format、max_output_tokens、request_kind 和 request_id；ChatResponse 的稳定字段包括 content、tool_calls、finish_reason、usage 和 model_id。原始供应商响应、思考内容、签名和凭据不进入公共 DTO 或任务事件。
 
-> 扫描件 PDF 建树的视觉能力分两个注入点：**页面 VLM 识别**（整页→block 列表，block 级）走 `vlm_client`（`VlmPageRecognizer`）；**TOC 视觉抽取 + agentic 问答视觉**（一次 vision chat→文本，文本级）走 `vision_client`（`ChatClient`）。两者形状不同构不共用。各实例可与 `chat_client` 连接不同 endpoint、使用不同模型；扫描件/视觉分支未注入所需实例时，提交阶段直接报错，不回退到 `chat_client`、不在两套之间静默回退。下游适配器示例见[十、VLM 访问下游适配器示例](#十vlm-访问下游适配器示例)。
+> `vlm_client` 是 Omni 扫描件页面版面识别端口，输出带坐标的 block 列表；TOC 视觉抽取与 agentic 问答视觉仍走统一的 `chat_client`，两者不要混用。
 
 ### 3.4 适配器实现示例
 
@@ -630,6 +622,7 @@ class ApplicationChatAdapter(ChatClient):
             tool_choice=request.tool_choice,
             response_format=request.response_format,
             max_output_tokens=request.max_output_tokens,
+            request_kind=request.request_kind,
             request_id=request.request_id,
         )
 
@@ -641,6 +634,11 @@ class ApplicationChatAdapter(ChatClient):
             usage=convert_usage(provider_response.usage),
             model_id=provider_response.model_id,
         )
+
+    async def acomplete(self, request: ChatRequest) -> ChatResponse:
+        """Call the gateway's native async API and apply the same normalization."""
+        provider_response = await self._model_gateway.acomplete(request)
+        return convert_chat_response(provider_response)
 
 
 class ApplicationEmbeddingAdapter(EmbeddingClient):
@@ -676,82 +674,71 @@ class ApplicationEmbeddingAdapter(EmbeddingClient):
 
 #### DbClient 实现
 
-`DbClient` 是下游侧唯一要实现的存储接口——5 个标准 DB 原语，与 KnowEdge 业务完全解耦。方法名沿用 ES/OpenSearch 风格（`index`/`get`/`search`/`bulk`/`delete_by_query`），当前默认后端为 ES/OpenSearch，下游包一层 `elasticsearch-py`（或 OpenSearch client）即可接入；其他兼容 DB 后端由下游自行适配同名方法，零 KnowEdge 依赖、零业务知识。
+`DbClient` 是下游侧唯一要实现的数据库接口。五个方法名称和签名保持不变，但参数和返回值是 KnowEdge 的数据库中立协议，不是 Elasticsearch 原生 action、query 或 hits。ES/OpenSearch、关系数据库和其他后端都由调用方适配。
+
+五个方法都属于公共契约；即使当前主要执行路径暂未调用其中某个方法，也不能从实现中删除。
 
 ```python
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Protocol
+
+from know_edge.sdk import BulkReceipt
 
 
 class DbClient(Protocol):
-    """DB 原语注入契约。方法名沿用 ES/OpenSearch 风格，当前默认后端为 ES/OpenSearch，
-    下游包一层 elasticsearch-py / OpenSearch client 即可；其他兼容 DB 后端由下游
-    适配同名方法。零 KnowEdge 依赖，零业务知识——只做 DB 调用转发。
-    字段塑形 / scope 过滤 / 查询构造 / raw dict 契约全在 KnowEdge 内部 DbTreeStore。"""
+    """Translate standard records and neutral queries to a caller-owned backend."""
 
-    def index(self, *, index: str, id: str, body: dict[str, Any]) -> dict[str, Any]:
-        """写入/覆盖单条 DB 文档（_id = id）。"""
+    def index(self, *, index: str, id: str, body: Mapping[str, Any]) -> Mapping[str, Any]:
         ...
 
-    def bulk(self, actions: list[dict[str, Any]]) -> dict[str, Any]:
-        """批量写入（actions 是标准 ES bulk action 列表，元素含 _index/_id/_source；兼容 DB 后端按等价批量写语义实现）。"""
+    def bulk(self, actions: Iterable[Mapping[str, Any]]) -> BulkReceipt:
+        """Atomically commit one Build publication and return its receipt."""
         ...
 
-    def delete_by_query(self, *, index: str, query: dict[str, Any]) -> dict[str, Any]:
-        """按 query 批量删除。"""
+    def delete_by_query(self, *, index: str, query: Mapping[str, Any]) -> Mapping[str, Any]:
         ...
 
-    def get(self, *, index: str, id: str) -> dict[str, Any] | None:
-        """按 _id 取单条文档 _source；不存在返回 None。"""
+    def get(self, *, index: str, id: str) -> Mapping[str, Any] | None:
         ...
 
     def search(
         self,
         *,
         index: str,
-        query: dict[str, Any],
-        source: list[str] | None = None,   # _source 投影，None = 全字段
+        query: Mapping[str, Any],
+        source: Sequence[str] | None = None,
         size: int = 100,
-    ) -> dict[str, Any]:
-        """查询；返回原始 hits 响应，KnowEdge 侧自行解析。"""
+    ) -> Mapping[str, Any]:
         ...
 ```
 
-下游最小参考实现（放你自己的项目里，KnowEdge 不提供）：
+适配器需要把 `{"filters": ..., "order_by": ...}` 翻译成物理查询，把物理结果恢复成 `{"total": ..., "hits": [{"id": ..., "source": ...}]}`。`bulk()` action 使用 `operation/index/id/body/query` 字段；不能直接返回 `helpers.bulk()` 的 tuple。
+
+下游实现骨架：
 
 ```python
 # db_client_impl.py
-from elasticsearch import Elasticsearch, helpers, NotFoundError
-
-
-class DbClientImpl:
-    """5 个标准 DB 操作的 elasticsearch-py 转发（ES/OpenSearch 后端示例）。零 KnowEdge 依赖。
-    其他兼容 DB 后端参照同名方法自行实现。"""
-
-    def __init__(self, es: Elasticsearch):
-        self._es = es
-
-    def index(self, *, index, id, body):
-        return self._es.index(index=index, id=id, document=body)
+class TenantBoundDbClient:
+    """Translate the neutral contract and enforce one tenant on all five methods."""
 
     def bulk(self, actions):
-        return helpers.bulk(self._es, actions)
+        publication = [self._translate_action(action) for action in actions]
+        result = self._backend.atomic_publish(publication)
+        return {
+            "acknowledged": True,
+            "errors": False,
+            "affected": result.affected,
+            "published_vector_count": result.published_vector_count,
+            "vector_searchable": result.vector_searchable,
+            "vector_index_id": result.vector_index_id,
+        }
 
-    def delete_by_query(self, *, index, query):
-        return self._es.delete_by_query(index=index, query=query)
-
-    def get(self, *, index, id):
-        try:
-            return self._es.get(index=index, id=id)["_source"]
-        except NotFoundError:
-            return None
-
-    def search(self, *, index, query, source=None, size=100):
-        return self._es.search(index=index, query=query, _source=source, size=size)
+    # index/delete_by_query/get/search 也必须实现，并采用相同租户绑定与字段恢复规则。
 ```
 
-#### FileSystem 实现
+#### FsClient 实现
 
-`FileSystem` 是与 `DbClient` 对称的持久对象存储端口——5 个原语（`read_bytes`/`write_bytes`/`list`/`exists`/`delete`，契约见 3.6），与 KnowEdge 业务完全解耦。下游包一层 `esdk-obs-python`（或 boto3 S3 兼容、本地目录）即可，零 KnowEdge 依赖、零业务知识。**只做对象读写转发，不分 json/text、不收业务语义**——JSON 序列化、key 前缀拼接、任务隔离全在 KnowEdge 内部，下游只认 `key` 与 `bytes`。
+`FsClient` 是与 `DbClient` 对称的持久对象存储端口——5 个方法（`read_bytes`/`write_bytes`/`list`/`exists`/`delete`，契约见 3.6）。下游可包装 OBS、S3 或本地目录；JSON 序列化和 object key 组织由 KnowEdge 侧负责。
 
 下游最小参考实现（放你自己的项目里，KnowEdge 不提供）——华为云 OBS 版：
 
@@ -762,7 +749,7 @@ from know_edge.contracts.filesystem import FileRef
 
 
 class ObsFileSystem:
-    """FileSystem 的 esdk-obs-python 转发（OBS 后端示例）。零 KnowEdge 依赖。
+    """FsClient 的 esdk-obs-python 转发（OBS 后端示例）。
     其他兼容后端（S3、本地目录、内存）参照同名方法自行实现。"""
 
     def __init__(self, obs: ObsClient, *, bucket: str):
@@ -803,30 +790,27 @@ client = KnowEdgeClient(ClientConfig(
     chat_client=injected_chat_client,
     embedding_client=injected_embedding_client,
     db_client=injected_db_client,
-    file_system=injected_file_system,        # 持久对象存储（OBS/S3/本地），处理持久 source/导出物/图片
-    vision_client=injected_vision_client,  # TOC 视觉抽取/问答视觉（条件必填）
-    vlm_client=injected_vlm_client,      # 页面 VLM 识别（条件必填）
-    cache_system=None,                   # 不传则用内置 MemoryCache（task-scoped 临时数据）
+    fs_client=injected_file_system,
+    vlm_client=injected_vlm_client,         # Omni 扫描件页面版面识别（block 级）
+    cache_client=None,                     # 不传则用内置 MemoryCache
 ))
 ```
 
 ### 3.5 DbClient 边界与多后端
 
-> `DbClient` 只做 DB 调用转发，**零 KnowEdge 依赖**——不 import 树模型、不算 sha256、不做门禁、不构造业务 query、不塑形 body。字段塑形、scope→`workspace_id`/`owner_id` 过滤、查询 DSL 构造、9 字段 raw dict 契约等业务逻辑全在 KnowEdge 内部 `DbTreeStore`，下游不实现、不直接调。契约变更或 DB 查询逻辑升级全在 KnowEdge 侧，下游不动。
+> `DbClient` 只依赖 SDK 公共契约，不依赖 KnowEdge core。它负责把标准记录、中立 query/action 翻译到物理数据库，并把结果恢复为标准 envelope；字段映射、物理路由和租户隔离都属于该适配层。
 >
-> **字段映射诉求**（下游既有 DB 字段名与 KnowEdge 不一致）：在下游自己的 `DbClient` 实现里做重命名/加字段即可——KnowEdge 永远用标准字段名与 `DbClient` 打交道，下游在 wrapper 里自行翻译，`ClientConfig` 不暴露 field_map/extra_fields 配置。
+> **租户边界**：SDK 不定义 `workspace_id`、`owner_id` 或其他租户字段，也不接收动态 `scope`。调用方应注入 tenant-bound DbClient，并在 `index`/`bulk`/`delete_by_query`/`get`/`search` 五个方法中保持一致隔离。
 >
-> **索引物理拓扑**（分片/副本/analyzer/HNSW 参数等）：在下游 `DbClientImpl.__init__` 或独立 bootstrap 脚本里一次性定，`ClientConfig` **不暴露索引名/分片/副本/HNSW 等任何物理拓扑字段**——逻辑数据集名（`document_trees`/`document_sections`/`section_chunks`）由 `DbClient` 常量固定（见 §7），运行时不读不改这些 settings。`dense_vector` 的 `dims` 在建索引 mapping 时定，须与所注入 embedding 模型实际维度一致。详见[七、DB 存储结构](#七db-存储结构)。
->
-> **未来多后端扩展**：`DbClient` 以 DB 原语注入，方法名沿用 ES/OpenSearch 风格但默认后端可替换；当前版本不另设高层存储端口，若后续要换后端，届时再冻结面向领域记录（而非 DB 原语）的高层端口，见 FAQ Q9。
+> **物理拓扑**：逻辑数据集固定为 `document_trees`、`document_pages`、`document_sections`、`section_chunks`。表、索引、schema、alias、分片和向量参数由 DbClient/bootstrap 自行决定，SDK 没有默认数据库后端。
 
-### 3.6 FileSystem 与 CacheSystem 边界
+### 3.6 FsClient 与 CacheClient 边界
 
-SDK 的存储接入分两套契约：**持久对象存储** `FileSystem`（必需）与**瞬态字节缓存** `CacheSystem`（可选）。两者职责严格分离，不互相替代。
+SDK 的存储接入分两套契约：**持久对象存储** `FsClient`（必需）与**瞬态字节缓存** `CacheClient`（可选）。两者职责严格分离，不互相替代。
 
-#### FileSystem（持久对象存储，必需）
+#### FsClient（持久对象存储，必需）
 
-`FileSystem` 是 provider-neutral 的对象文件系统契约，用对象 key 而非 POSIX 路径，使同一 runtime 可由本地目录、OBS、S3 或内存实现支撑：
+`FsClient` 是 provider-neutral 的对象文件系统契约，用对象 key 而非 POSIX 路径，使同一 runtime 可由本地目录、OBS、S3 或内存实现支撑：
 
 ```python
 @dataclass(frozen=True)
@@ -838,7 +822,7 @@ class FileRef:
     etag: str | None = None
 
 
-class FileSystem(Protocol):
+class FsClient(Protocol):
     def read_bytes(self, ref: FileRef) -> bytes: ...
     def write_bytes(self, key: str, data: bytes, *, media_type: str | None = None) -> FileRef: ...
     def list(self, prefix: str) -> tuple[FileRef, ...]: ...
@@ -849,19 +833,19 @@ class FileSystem(Protocol):
 契约要点：
 
 - **是持久对象存储接口**，可实现为 OBS、S3、本地目录或其他持久存储。实现自持鉴权、传输、分页、重试及第三方抽取器所需的私有本地 spooling。
-- **只承载持久化对象**：持久 source、最终导出物、durable checkpoint、持久图片、显式 debug artifact。**任务临时数据绝不进入 FS**——它走 `CacheSystem`。
+- **只承载显式持久化对象**：当前 SDK 不自动保存原始 `input_bytes`；显式 `output_json` 和 debug artifact 才写入 FS。任务临时数据走 `CacheClient`。
 - **无能力 preflight**：不支持或失败的操作在调用时抛异常并附可用原因，不做前置能力探测。
-- **bucket/endpoint/凭据**由实现自持，`ClientConfig` 只收 `file_system` 实例——对齐 `DbClient` 不暴露物理拓扑。
+- **bucket/endpoint/凭据**由实现自持，`ClientConfig` 只收 `fs_client` 实例。
 - **不提供高层组合原语**：无批量写、无 append。要批量是调用方循环 `write_bytes`，要 append 是调用方 `read_bytes`+拼+`write_bytes`。避免在基本原语层泄漏对象存储没有的能力。
 
 #### 输入与导出的 FS 落点
 
-- `build` 的持久 source（调用方投递的 `input_bytes`）最终被持久化进注入的 FS，在 FS 中以 `FileRef` 表示；调用方传 `input_bytes` + `input_name`，不直接感知 FS 内部的 key。
+- `build` 直接消费调用方提交的 `input_bytes`，不会自动将原始输入写入 FS；原始文档的持久化、下载和预览由调用方系统负责。
 - `output_json` 是 FS object key，**不应描述为必然的本地文件路径**——它在 FS 中是一个对象，后端是本地目录还是 OBS 由实现决定。
 
-#### CacheSystem（瞬态字节缓存，可选）
+#### CacheClient（瞬态字节缓存，可选）
 
-独立 `CacheSystem` 契约（`MemoryCache` 是 SDK 内置默认实现）：
+独立 `CacheClient` 契约（`MemoryCache` 是 SDK 内置默认实现）：
 
 ```python
 @dataclass(frozen=True)
@@ -874,7 +858,7 @@ class CacheRef:
 class CacheMissError(KeyError): ...
 
 
-class CacheSystem(Protocol):
+class CacheClient(Protocol):
     def get(self, ref: CacheRef) -> bytes: ...           # 不存在抛 CacheMissError
     def put(self, key: str, data: bytes) -> CacheRef: ...
     def list(self, prefix: str) -> tuple[CacheRef, ...]: ...
@@ -886,10 +870,10 @@ class CacheSystem(Protocol):
 契约要点：
 
 - **只承载 task-scoped staging**——同一任务内阶段间传递的临时字节。
-- **普通用户不需实现**：未注入 `cache_system` 时 SDK 使用内置 `MemoryCache`。
+- **普通用户不需实现**：未注入 `cache_client` 时 SDK 使用内置 `MemoryCache`。
 - **内部阶段在数据消费完后立即释放**；返回的 handle 在所属阶段释放前可读，但调用方不得假设它存活到 Build/Query attempt 结束。
 - **attempt 终态只做兜底清理**：仅在异常、取消或遗漏情况下对 task 前缀做清理，不构成正常路径。
-- **不提供跨进程恢复或持久事实语义**：条目可被驱逐、从不作为持久真相。持久输入、输出、显式 debug artifact、durable checkpoint 必须用 `FileSystem` 或 durable run sink，不用此接口。
+- **不提供跨进程恢复或持久事实语义**：条目可被驱逐、从不作为持久真相。显式持久输出和 debug artifact 必须用 `FsClient`，不用此接口。
 - **诊断 artifact**：Pro/Lite 默认不写诊断 artifact；只有 `debug_log=True` 时才通过 FS 持久化诊断产物。
 
 ### 3.7 可选运行时适配器 RunCallback
@@ -905,7 +889,7 @@ class CacheSystem(Protocol):
 
 ### 4.1 职责
 
-把一个原始文档解析为内存文档表示，必要时调用注入的 VLM 实例处理扫描页或视觉目录，构建结构化文档树，生成 section/chunk，调用注入的 Embedding 实例生成向量，并通过注入的 DbClient 写入三个逻辑数据集发布可答题的数据。
+把原始文档解析为内存文档表示；扫描件页面按需调用注入的 `vlm_client` 提取带坐标的版面 block，TOC 视觉抽取等多模态 LLM 请求统一调用 `chat_client`。随后构建结构化文档树，生成 page/section/chunk，调用注入的 Embedding 实例生成向量，并通过 DbClient 原子发布四个逻辑数据集。
 
 共享 runtime 负责完整编排：
 
@@ -916,11 +900,11 @@ class CacheSystem(Protocol):
   → 扁平化 sections
   → 生成 chunks
   → 生成 embeddings
-  → 塑形 DB body（含 scope 注入）
-  → 写三数据集（index / bulk）
+  → 生成数据库中立的标准记录与 action
+  → 一次 bulk 原子发布四个逻辑数据集和 current pointer
 ```
 
-SDK Build 固定 `build_vectors=True`：必须生成向量并通过 `DbClient` 完成三数据集发布，向量写入完成、可检索后才返回 `status="completed"`。`chat_client`/`embedding_client`/`db_client`/`file_system` 任一缺失在提交阶段直接报错，不创建降级成功结果、不静默跳过任何阶段。
+SDK Build 固定 `build_vectors=True`：向量写入完成且 DbClient 证明可检索后才返回 `status="completed"`。`chat_client`/`embedding_client`/`db_client`/`fs_client` 任一缺失在构造或执行阶段报错。
 
 ### 4.2 接口
 
@@ -929,14 +913,13 @@ SDK Build 固定 `build_vectors=True`：必须生成向量并通过 `DbClient` �
 ```python
 def build(
     self,
-    *,
     input_bytes: bytes,
+    *,
     input_name: str,
     doc_id: str | None = None,
     tree_mode: str = "pro",
     debug_log: bool = False,
     output_json: str | None = None,
-    scope: Any | None = None,
     run_callback: RunCallback | None = None,
 ) -> BuildResult: ...
 ```
@@ -946,14 +929,13 @@ def build(
 ```python
 def submit_build(
     self,
-    *,
     input_bytes: bytes,
+    *,
     input_name: str,
     doc_id: str | None = None,
     tree_mode: str = "pro",
     debug_log: bool = False,
     output_json: str | None = None,
-    scope: Any | None = None,
     run_callback: RunCallback | None = None,
 ) -> TaskHandle[BuildResult]: ...
 ```
@@ -963,20 +945,19 @@ def submit_build(
 | 参数 | 类型 | 默认 | 说明 |
 |---|---|---|---|
 | input_bytes | bytes | — | 文档二进制；调用方负责读取源文件（本地路径、OBS/S3 对象等）为 bytes 后投递。SDK 公开契约不暴露本地路径读取 |
-| input_name | str | — | 配合 input_bytes 提供文件名，用于类型判断与持久化命名；必填 |
-| doc_id | str \| None | 自动生成 | 文档唯一 ID；未传时由规范化内容生成稳定 ID |
+| input_name | str | — | 配合 input_bytes 提供文件名，用于类型判断与展示命名；必填 |
+| doc_id | str \| None | 自动生成 | 文档唯一 ID；未传时由源字节 SHA256 生成稳定 ID |
 | tree_mode | str | pro | pro 完整多层树；lite 精简树 |
-| debug_log | bool | False | 是否请求额外调试事件；不改变任务正确性 |
-| output_json | str \| None | None | 可选树 JSON 导出的 FS object key；后端是本地目录还是 OBS 由 `file_system` 实现决定 |
-| scope | Any \| None | None | 调用方提供的租户/权限上下文；runtime 原样传给存储端口 |
+| debug_log | bool | False | 是否通过 fs_client 写出任务调试 artifact；不改变任务正确性 |
+| output_json | str \| None | None | 可选树 JSON 导出的相对 FS object key；不能是本地绝对路径 |
 | run_callback | RunCallback \| None | None | 每次任务的进度/日志观察器 |
 
 输入校验：
 
 - `input_bytes` 与 `input_name` 均**必填**：调用方负责把源文件（本地路径、OBS/S3 对象等）读取为 bytes 后投递；SDK 公开契约不暴露本地路径读取，不接受 `input_path`。两者缺一在提交阶段直接报错。
-- `chat_client` / `embedding_client` / `db_client` / `file_system` 均**必需**：SDK Build 固定 `build_vectors=True`，必须生成向量并通过 `DbClient` 完成三数据集发布。任一未注入在提交阶段直接报错，不创建降级成功结果、不静默跳过任何阶段。
-- `vision_client` 为**条件必填**：agentic 问答视觉 / 扫描件 TOC 视觉抽取分支未注入时提交阶段报错，不回退到 chat_client、不静默降级。
-- `vlm_client` 为**条件必填**：扫描件**页面 VLM 识别**分支（`VlmPageRecognizer`，见 3.3）未注入时提交阶段报错，不回退到 chat_client、不静默降级。示例实现为 `ApplicationVlmRecognizer`（见 10.1）。
+- `chat_client` / `embedding_client` / `db_client` / `fs_client` 均**必需**；Build 固定生成向量并通过一次 `DbClient.bulk()` 原子发布。
+- TOC 视觉抽取与其他多模态 LLM 请求通过 `chat_client` 的 `image_inputs` 和 `request_kind` 承载，不存在第二个 ChatClient 注入点。
+- `vlm_client` 为**条件必填**：Omni 扫描件页面版面识别分支（`VlmPageRecognizer`，见 3.3）使用用户部署模型输出 block 列表。示例实现见 10.1。
 - run_callback 是 per-run 数据。
 
 ### 4.4 输出
@@ -984,24 +965,41 @@ def submit_build(
 #### BuildResult 字段
 
 ```python
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class BuildResult:
     doc_id: str
-    status: str
-    output_json: str | None
-    sections: list[DocSection] | None
-    chunks: list[DocChunk] | None
+    status: Literal["completed"]
+    retrieval_ready: bool
+    revision_id: str
+    tree_id: str
+    tree: Mapping[str, Any]
+    section_count: int
+    chunk_count: int
+    vector_count: int
+    vector_dimensions: int | None
+    output_json: str | None = None
+    output_ref: FileRef | None = None
+    sections: tuple[DocSection, ...] = ()
+    chunks: tuple[DocChunk, ...] = ()
+    warnings: tuple[str, ...] = ()
 ```
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | doc_id | str | 文档唯一 ID |
 | status | str | 仅 `completed`（成功终态）；失败/取消不通过 DTO 返回，见 4.4 错误语义 |
+| retrieval_ready | bool | 树、分块和向量已成功发布且可检索 |
+| revision_id / tree_id | str | 不可变 Revision 与本次 Tree 身份 |
+| tree | Mapping | 对外树结构 |
+| section_count / chunk_count / vector_count | int | 本次 Build 的投影与向量数量 |
+| vector_dimensions | int \| None | 已发布向量维度 |
 | output_json | str \| None | 传入 output_json 且成功写出时有值 |
-| sections | list[DocSection] \| None | 成功时返回扁平节点副本 |
-| chunks | list[DocChunk] \| None | 成功时返回 chunk 副本；不含 embedding |
+| output_ref | FileRef \| None | 显式导出成功后的对象引用 |
+| sections | tuple[DocSection, ...] | 扁平节点副本 |
+| chunks | tuple[DocChunk, ...] | chunk 副本；不含 embedding |
+| warnings | tuple[str, ...] | 非终止性告警 |
 
-> **无 `error` 字段、无 `retrieval_ready` 字段**。失败/取消不产生 `BuildResult`：`TaskHandle.result()` 在执行失败时**原样重新抛出任务异常**，取消时抛 `TaskCancelledError`，等待超时抛 `TimeoutError`；`TaskHandle.exception()` 用于不重抛地查看终态异常（见 4.5）。Embedding 向量不进入 BuildResult，但 SDK 只有在向量已通过 `db_client` 写入 `section_chunks` 数据集、可检索后才返回 `status="completed"`。
+> `BuildResult` 无 `error` 字段。失败/取消不产生结果 DTO；`result()` 重新抛出任务异常或 `TaskCancelledError`。Build 成功时 `retrieval_ready=True` 且 `vector_count == chunk_count`。
 
 task_id 不塞进 BuildResult，而由 TaskHandle.task_id 暴露。这样同步业务 DTO 保持收窄，异步控制信息也不会与文档结果混在一起。
 
@@ -1045,9 +1043,17 @@ task_id 不塞进 BuildResult，而由 TaskHandle.task_id 暴露。这样同步�
 BuildResult(
     doc_id="7f3c1a2e-8b4d-4e1f-9c2a-3b5d6e7f8a9b",
     status="completed",
+    retrieval_ready=True,
+    revision_id="...",
+    tree_id="...",
+    tree={...},
+    section_count=12,
+    chunk_count=24,
+    vector_count=24,
+    vector_dimensions=1024,
     output_json="reports/WALMART_2024Q1_10Q.tree.json",
-    sections=[...],
-    chunks=[...],
+    sections=(...),
+    chunks=(...),
 )
 ```
 
@@ -1081,13 +1087,13 @@ BuildResult(
 ```python
 def query(
     self,
-    question: str | AgenticQuestion,
+    question: str,
     *,
-    document_ids: list[str] | None = None,
-    scope: Any | None = None,
-    output: OutputMode = OutputMode.ANSWER,
+    document_ids: Sequence[str] | None = None,
+    output: OutputMode | str = OutputMode.ANSWER,
     policy: QueryPolicy | str | None = None,
     run_callback: RunCallback | None = None,
+    metadata: Mapping[str, Any] | None = None,
 ) -> SdkQueryResult: ...
 ```
 
@@ -1096,13 +1102,13 @@ def query(
 ```python
 def submit_query(
     self,
-    question: str | AgenticQuestion,
+    question: str,
     *,
-    document_ids: list[str] | None = None,
-    scope: Any | None = None,
-    output: OutputMode = OutputMode.ANSWER,
+    document_ids: Sequence[str] | None = None,
+    output: OutputMode | str = OutputMode.ANSWER,
     policy: QueryPolicy | str | None = None,
     run_callback: RunCallback | None = None,
+    metadata: Mapping[str, Any] | None = None,
 ) -> TaskHandle[SdkQueryResult]: ...
 ```
 
@@ -1110,19 +1116,19 @@ def submit_query(
 
 | 参数 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
-| question | str \| AgenticQuestion | 是 | — | 用户问题 |
-| document_ids | list[str] \| None | 否 | None | 指定文档；None 时由 Provider 在 scope 内列出 answer-ready 文档 |
-| scope | Any \| None | 否 | None | 调用方提供的租户/权限上下文 |
-| output | OutputMode | 否 | ANSWER | 返回完整答案或仅候选 |
+| question | str | 是 | — | 用户问题；`AgenticQuestion` 是内部 Runtime 模型，不是公共输入类型 |
+| document_ids | Sequence[str] \| None | 否 | None | 指定文档；None 时从当前 bound DbClient 的可见范围列出最多 500 个 answer-ready 文档 |
+| output | OutputMode \| str | 否 | ANSWER | 返回完整答案或仅候选 |
 | policy | QueryPolicy \| str \| None | 否 | precise | 公开策略仅两个名称：`precise`（高召回精细）与 `balanced`（低成本平衡）。`QueryPolicy.resolve()` 接受枚举、字符串或 None（默认 `precise`），未知值抛 `ValueError` |
 | run_callback | RunCallback \| None | 否 | None | 任务进度与日志观察器 |
+| metadata | Mapping[str, Any] \| None | 否 | None | 传入内部 QueryCommand 的调用方元数据副本 |
 
 `QueryPolicy` 是 `StrEnum`，公开值固定为 `precise` / `balanced`，不暴露内部稳定 ID（如 HIGH_RECALL/LOW_COST）。当前检索策略不依赖 Rerank；后续对外开放 Rerank 能力后，所选 policy 需要 Rerank 而未注入时，提交阶段将直接报错，不静默退化到另一策略。
 
 ### 5.5 输出
 
 ```python
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SdkQueryResult:
     output: str
     task_id: str
@@ -1130,9 +1136,9 @@ class SdkQueryResult:
     answer: str
     status: str
     confidence: str
-    caveats: list[str]
-    candidates: list[SdkCandidate]
-    citations: list[dict]
+    caveats: tuple[str, ...]
+    candidates: tuple[SdkCandidate, ...]
+    citations: tuple[Citation, ...]
     stop_reason: str
     usage: dict
 ```
@@ -1145,9 +1151,9 @@ class SdkQueryResult:
 | answer | 合成答案 | 空串 |
 | status | answered / insufficient_evidence / max_rounds | candidates_only |
 | confidence | high/medium/low 或空串 | 空串 |
-| caveats | 答案告诫 | 空列表 |
+| caveats | 答案告诫 | 空 tuple |
 | candidates | 全量 EvidenceLedger | 全量 EvidenceLedger |
-| citations | 引用 candidate 的 evidence_id | 空列表 |
+| citations | `Citation` 对象，通过 evidence_id 引用 candidate | 空 tuple |
 | stop_reason | 终止原因 | 终止原因 |
 | usage | 模型调用用量 | 不含最终合成 |
 
@@ -1167,6 +1173,7 @@ class SdkQueryResult:
 | title_path | str | 标题路径 |
 | pages | str | 页码范围 |
 | excerpt | str | agent 实际读取的正文片段 |
+| metadata | Mapping[str, Any] | 未投影到固定字段的附加证据元数据 |
 
 ### 5.6 输入输出实际示例
 
@@ -1270,7 +1277,7 @@ class TaskHandle(Generic[T]):
         after_sequence: int = 0,
     ) -> AsyncIterator[TaskEvent]: ...
 
-    def logs(self, after_sequence: int = 0) -> Iterator[TaskEvent]: ...
+    def logs(self, after_sequence: int = 0) -> tuple[TaskLog, ...]: ...
 
     def retry(self) -> TaskHandle[T]: ...
 ```
@@ -1285,14 +1292,16 @@ class TaskHandle(Generic[T]):
 | `retry_of` | `@property -> str \| None` | 只读，指向本任务重试自的原任务 `task_id`；首次提交的任务为 `None`。 | 审计重试链路；UI 展示"来自哪次失败重试"。 |
 | `status()` | `-> TaskStatus` | 非阻塞返回当前状态枚举（`queued`/`running`/`cancelling`/`completed`/`failed`/`cancelled`）。不触发执行、不等待。 | 轮询前判活；与 `progress` 配合做状态展示。 |
 | `progress` | `@property -> int` | 只读，0–100 整数进度快照。`queued` 时 0；**只有成功终态（`completed`）必然为 100**，失败和取消保留中断时最后已知的进度值。**无需消费事件流即可读取**。 | 控制台、REST 状态接口、WebUI 轮询——这些只需一个数，不必拉事件流。 |
-| `cancel(reason=...)` | `-> bool` | **协作式**取消，只提交取消请求、不阻塞等待清理完成。被 runtime 接受返回 `True`，任务已终态返回 `False`。幂等。请求提交后任务先进入 `cancelling`，待 runtime 在阶段边界/外部调用前后确认后才转 `cancelled`。 | 运营中止长任务、用户主动取消。 |
+| `cancel(reason=...)` | `-> bool` | **协作式**取消。被接受返回 `True`；终态、已在 cancelling 或已进入 commit 区段时返回 `False`。提交后仍需等待最终状态。 | 运营中止长任务、用户主动取消。 |
 | `result(timeout=...)` | `-> T` | **同步阻塞**至任务终态。`completed` 返回业务结果 `T`；`failed` **原样重新抛出任务异常**（不返回失败 DTO）；`cancelled` 抛 `TaskCancelledError`；`timeout` 到期抛 `TimeoutError`。 | 同步集成、脚本、CLI——`submit_build` 后直接 `task.result()` 拿成功结果，失败靠捕获异常。 |
 | `aresult(timeout=...)` | `async -> T` | `result()` 的**异步对应物**，需 `await`。语义与 `result()` 一致（成功返回 `T`，失败重抛，取消抛 `TaskCancelledError`，超时抛 `TimeoutError`）。 | asyncio 上下文——配合 `astream_events` 做异步监听后取终态。 |
 | `exception(timeout=...)` | `-> BaseException \| None` | 阻塞至终态后**不重抛**地查看终态异常：`failed` 返回任务异常，`cancelled` 返回 `TaskCancelledError`，`completed` 返回 `None`。用于想观察失败原因但不中断当前控制流的场景。 | 排障、记录终态异常而不触发异常传播。 |
 | `events(after_sequence=0)` | `-> Iterator[TaskEvent]` | 同步迭代，从 `after_sequence` 之后持续到任务终态的事件流。`sequence` 严格递增，可作去重与断点游标。 | 同步消费阶段/进度/日志/消息，做结构化记录或断点续传。 |
 | `astream_events(after_sequence=0)` | `async -> AsyncIterator[TaskEvent]` | `events()` 的**异步对应物**，`async for` 消费。 | asyncio 上下文异步监听——与 `aresult` 配套。 |
-| `logs(after_sequence=0)` | `-> Iterator[TaskEvent]` | 同步迭代**结构化日志**事件（`TaskEvent` 中 `event_type` 为日志类者），从 `after_sequence` 之后续消费至终态。语义与 `events()` 同源，只是按日志维度过滤/投映。 | 结构化运行日志消费、审计。 |
-| `retry()` | `-> TaskHandle[T]` | **仅对 `failed` 任务调用**，**创建新任务和新 `task_id`**（不复用原 `task_id`），复制原始不可变输入与配置快照，并设置新 handle 的 `retry_of` 指向原失败任务。原任务及其结果、事件保持不变。对非 `failed` 任务调用抛错。 | 失败任务重试。 |
+| `logs(after_sequence=0)` | `-> tuple[TaskLog, ...]` | 返回调用时已经产生的结构化日志快照，不持续阻塞。用 `after_sequence` 获取增量。 | 结构化运行日志消费、审计。 |
+| `retry()` | `-> TaskHandle[T]` | **仅对 `failed` 任务调用**，创建新任务和新 `task_id`，并设置 `retry_of`。原任务状态、异常和事件保持不变。对非 `failed` 任务调用抛错。 | 失败任务重试。 |
+
+`TaskLog` 字段为 `sequence`、`level`、`message`、`fields`、`timestamp`。
 
 **同步 vs 异步成对**：`result()`/`aresult()`、`events()`/`astream_events()` 是两对同步/异步等价接口。同步路径用 `submit_*` + `events()` + `result()`；asyncio 路径用 `submit_*` + `astream_events()` + `await aresult()`。`submit_build`/`submit_query` 本身是同步立即返回的，两条路径都从它起步。**不提供 pause/resume。**
 
@@ -1315,19 +1324,19 @@ queued → running → completed
 规则：
 
 - 不支持 pause/resume。
-- cancel 幂等；终态任务返回 False。请求被接受后任务先转 `cancelling`，待 runtime 在阶段边界及模型/存储调用前后确认后才转 `cancelled`。
+- cancel 是协作式请求；终态、已在 cancelling 或进入 commit 区段后返回 False。请求被接受后任务先转 `cancelling`，待 runtime 在阶段边界及模型/存储调用前后确认后才转 `cancelled`。
 - 取消是协作式的，runtime 在阶段边界及模型/存储调用前后检查。
-- 注入的 Provider 若支持请求级 abort，runtime 会注册 abort；否则已发出的外部请求可能要等返回或超时后才能结束。
+- 当前公共模型 Protocol 没有 request-abort hook；已发出的外部请求通常需要等待返回或超时。
 - `retry()` 仅对 `failed` 任务创建新任务（复制原始不可变输入与配置快照，设置 `retry_of`）；对非 `failed` 任务调用抛错。原任务及其事件保持不可变。
 - `result()`/`aresult()`：`completed` 返回业务结果；`failed` 重抛任务异常；`cancelled` 抛 `TaskCancelledError`；等待超时抛 `TimeoutError`。`exception()` 用于不重抛地查看终态异常（`failed` 返回异常、`cancelled` 返回 `TaskCancelledError`、`completed` 返回 `None`）。
-- `logs()` 返回结构化日志事件流，与 `events()` 同源、按日志维度投映。
+- `logs()` 返回调用时已有的 `tuple[TaskLog, ...]` 快照，不持续阻塞。
 - events 是从 after_sequence 之后持续到任务终态的同步事件流；astream_events 提供等价异步事件流。
 - `progress` 返回 0 到 100 的整数进度快照，无需消费事件流即可读取；`queued` 时为 0，**只有 `completed` 必然为 100**，`failed`/`cancelled` 保留最后已知进度。普通控制台、REST 状态接口和 WebUI 轮询应优先使用该属性，需要阶段、消息、日志、断点游标或完整审计记录时再使用 events() / astream_events() 或 RunCallback。
 
 ### 6.2 TaskEvent
 
 ```python
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TaskEvent:
     sequence: int
     task_id: str
@@ -1338,6 +1347,7 @@ class TaskEvent:
     timestamp: str
     progress_current: int | None
     progress_total: int | None
+    progress_percent: float | None
     message_code: str | None
     payload: Mapping[str, Any]
 ```
@@ -1349,13 +1359,14 @@ class TaskEvent:
 | `sequence` | int | 单任务内**严格递增**的事件序号。是去重与断点游标的依据——`events(after_sequence=N)` / `astream_events(after_sequence=N)` 从 N 之后续消费；对象存储/日志实现应把它放进 key，避免同类事件覆盖。 |
 | `task_id` | str | 产出本事件的任务 ID，与 `TaskHandle.task_id` 一致。跨任务消费事件流时用它区分来源。 |
 | `task_kind` | str | 任务种类标识（如 build / query），用于区分事件来自建树还是问答。Build 与 Query 共用同一事件信封，靠本字段分流。 |
-| `event_type` | str | 事件类型（如 stage / event / summary 等）。`RunCallback.on_event(event_type, ...)` 与本字段同名同源——`TaskEvent` 是 runtime 内部真源，`RunCallback` 是对外适配面。 |
-| `stage` | str \| None | 事件所属的执行阶段标识。Build 侧阶段取值为 `input`/`parse`/`vision`/`tree_build`/`sectioning`/`chunking`/`embedding`/`vector_index`/`publication`，Query 侧为 `document_resolution`/`tree_loading`/`retrieval`/`reasoning`/`answer_synthesis`/`citation_validation`。非阶段绑定的事件为 `None`。 |
-| `state` | str \| None | 当前阶段内的子状态/进度标记，描述"本阶段进行到哪一步"。比 `stage` 更细一档，非状态机终态（终态看 `TaskHandle.status()`）。无子状态时为 `None`。 |
+| `event_type` | str | 事件类型（当前主要为 `state`/`progress`/`log`）。`RunCallback.on_event(event_type, ...)` 与本字段同名同源。 |
+| `stage` | str \| None | 当前 Build 阶段包括 `validating_source`/`resolving_duplicate`/`extracting_content`/`analyzing_structure`/`building_structure`/`generating_summary`/`validating_output`/`publishing_revision`；Query 进度阶段为 `trees_resolved`/`engine_completed`/`answer_ready`。调用方应容忍新增阶段。 |
+| `state` | str \| None | state 事件携带的公开生命周期状态；非状态事件通常为 `None`。终态仍以 `TaskHandle.status()` 为准。 |
 | `timestamp` | str | 事件发生时间戳（字符串形式，runtime 生成）。用于事件排序展示与耗时统计。 |
 | `progress_current` | int \| None | 本事件的当前进度数（与 `progress_total` 配对，表示 `current/total`）。消费事件流时用它做阶段内进度展示。只想要整体快照、不需要阶段内细分时，直接读 `TaskHandle.progress` 即可，不必解析事件。 |
 | `progress_total` | int \| None | 本事件所属阶段/步的总进度数。`progress_current/progress_total` 给出阶段内比例。无进度语义的事件两者皆为 `None`。 |
-| `message_code` | str \| None | 稳定的消息/告警代码，供调用方据此做处理或过滤（不靠自由文本 message 判断）。无消息时为 `None`。 |
+| `progress_percent` | float \| None | 事件产生时的整体进度百分比。无进度语义时为 `None`。 |
+| `message_code` | str \| None | Runtime 映射出的消息标识或文本；当前不作为跨版本稳定错误码承诺。 |
 | `payload` | Mapping[str, Any] | 事件附加载荷，按 `event_type`/`stage` 携带结构化键值（如阶段名、状态、耗时 `duration_ms`、`task_id`、`sequence` 等）。**不含模型凭据、数据库凭据或原始 SDK 私有响应**——受 8.2 异常类型与信息脱敏约束。`RunCallback` 的 `on_stage`/`on_event`/`on_summary` 各自的 meta/payload/summary 即从本字段及事件信封适配而来。 |
 
 保证：
@@ -1395,17 +1406,23 @@ key = f"runs/{task_id}/events/{sequence:012d}-{event_type}.json"
 
 ## 七、DB 存储结构
 
-> 本部分定义 DB 注入方案下 KnowEdge 内部通过 `DbClient` 写入的**三个逻辑数据集**。`DbClient` 在 `contracts/database.py` 暴露三个逻辑数据集常量：`DOCUMENT_TREES_INDEX="document_trees"`、`DOCUMENT_SECTIONS_INDEX="document_sections"`、`SECTION_CHUNKS_INDEX="section_chunks"`——这是公共数据集名称，**不是 `ClientConfig` 字段**：`ClientConfig` 不暴露任何物理索引名/分片/副本/参数等拓扑字段（见 3.2）。下游 `DbClient` 实现按这三个名称建对应存储（ES/OpenSearch 的 mapping + settings，或关系库的表）：`number_of_shards`/`number_of_replicas`、analyzer（如 `ik_max_word`）、`dense_vector` 的 HNSW 参数（`m`/`ef_construction`/`similarity`）等物理拓扑在建索引时一次性定，运行时不读不改这些 settings。换其他兼容 DB 后端时，由下游在 wrapper/bootstrap 脚本里按等价能力建表/建索引。若在 `DbClient` wrapper 里走自定义字段名，mapping 字段名相应改。`dense_vector` 的 `dims` 在建索引 mapping 时定，须与所注入 embedding 模型实际维度一致（见 7.2）。
-
-DB 侧维护三个逻辑数据集。**只有 `document_trees` 是问答主路径强依赖的**，其余给检索工具/前端展示用：
+DbClient 使用四个稳定逻辑数据集。这些名称不是物理表或索引；表、schema、alias、RLS、分片和向量参数由调用方实现决定。
 
 | 数据集 | 常量 | 用途 | 问答主路径是否读 |
 |---|---|---|---|
-| `document_trees` | `DOCUMENT_TREES_INDEX` | 树头 + 完整文档树 payload（含节点 text） | **是**（取树来源，`TreeResolver` 重建） |
+| `document_trees` | `DOCUMENT_TREES_INDEX` | current pointer + 不可变 Revision Tree | **是** |
+| `document_pages` | `DOCUMENT_PAGES_INDEX` | PDF 不可变物理页文本证据 | **是**（PDF `read_pages`） |
 | `document_sections` | `DOCUMENT_SECTIONS_INDEX` | 文档树节点行（结构/元数据 + 节点正文，供检索工具/展示） | 否 |
 | `section_chunks` | `SECTION_CHUNKS_INDEX` | 检索分块（含 embedding，供检索工具） | 否 |
 
-> **没有独立的公共 `document_tree_nodes` 数据集**——节点级展开由 `document_sections` 承载（节点行 + 节点正文 `text`）。`document_sections` 与 `document_trees.tree_payload` 整树 blob 信息重叠但形态不同：问答主路径走 `document_trees` 一次性取整树重建，结构化检索/展示走 `document_sections` 节点行。当前 `KnowEdgeClient.query`（agentic 问答主路径）不读 `document_sections`/`section_chunks`——agent 在 `document_trees` 加载的内存树里检索。但 `document_sections`/`section_chunks` 是 agentic 路径的"出口"（写完给检索/前端用），也是 KnowEdge 原生 retrieval 流水线（独立对外暴露的检索 API）的召回源数据。SDK 第一版只收 `build`/`query`（agentic），retrieval 路径暂未收口；将来若收口，复用同一 `DbClient`。
+`document_trees` 使用 `current:{document_id}` 指针定位 `revision:{document_revision_id}`。PDF Query 锁定 Revision 后从 `document_pages` 读取物证，不重新打开原始 PDF。
+
+页、章节和分块记录都携带 `document_id`、`document_revision_id`、`tree_id`；页记录还包含 `physical_page`、`text`、`text_sha256`，chunk 向量包含 `embedding`、`dimensions`、`embedding_model`。
+
+<details>
+<summary>历史 ES mapping 草案（仅供迁移参考，不属于当前 SDK 标准记录）</summary>
+
+> 下列 7.1/7.2 mapping 来自旧版三数据集设计，字段和物理 ES 配置不构成当前冻结契约；新接入请以 DbClient 收到的标准 body/query/action 为准。
 
 ### 7.1 document_trees 索引（★ 问答主路径取树来源）
 
@@ -1580,9 +1597,11 @@ DB 侧维护三个逻辑数据集。**只有 `document_trees` 是问答主路径
 
 > `embedding` 的 `dims` 在 `PUT` 索引 mapping 时定，不应在 SDK 契约中硬编码为 1024；建索引时须与所注入 embedding 模型实际维度一致。
 
-### 7.3 写入语义：delete-then-write
+</details>
 
-`DbTreeStore` 对每个文档的每个数据集按 `doc_id` 采用 delete-then-write：先 `delete_by_query(term: doc_id)` 清掉旧记录，再 `index`（trees）/`bulk`（sections、chunks）写新记录。这保证同一文档的旧数据被整体替换，不会残留半截旧版本与半截新版本混读。多租户 `workspace_id`/`owner_id` 由 `DbTreeStore` 从调用点 `scope` 注入到顶层字段，问答侧取树/列文档时按 scope 构造 term 过滤。
+### 7.3 写入语义：单次原子发布
+
+一个 Build 只调用一次 `DbClient.bulk(actions)`。action stream 依次清理同一 Revision 的 page/section/chunk、写入不可变 Revision Tree 和投影记录，最后更新 current pointer。DbClient 必须全量提交或整体回滚；成功 receipt 至少包含 `acknowledged=True`、`errors=False`、`affected`，含向量时还要报告准确的 `published_vector_count` 与 `vector_searchable=True`。旧 Revision 不会按 `document_id` 自动删除。
 
 ### 7.4 tree_payload 嵌套结构（★ 重要）
 
@@ -1660,16 +1679,16 @@ Build 与 Query 不携带终端错误 DTO：`BuildResult` 无 `error` 字段、`
 
 - 参数和配置错误：在同步调用或 `submit_build`/`submit_query` 提交阶段抛出异常，不创建任务。
 - 执行期错误：任务进入 `failed`；调用 `TaskHandle.result()` / `aresult()` 时**原样重新抛出任务异常**（不返回失败 DTO）。`TaskHandle.exception()` 可不重抛地查看该终态异常。失败信息同时进入任务事件。
-- 结构化输出错误：初始生成失败后最多执行两次修复重试；仍未通过 JSON 与业务结构校验时，任务以异常形式失败（异常类型表示 `structured_output_invalid`）。
+- 结构化输出错误：由具体 Build/Query 阶段按自身校验和修复策略处理；公共 SDK 不冻结统一的“两次修复”或 `structured_output_invalid` 错误码。
 - 取消：任务经 `cancelling` 进入 `cancelled`，不进入普通失败重试路径；`result()` / `aresult()` 抛 `TaskCancelledError`，`exception()` 返回 `TaskCancelledError`。
 - 等待超时：`result()` / `aresult()` / `exception()` 在 `timeout` 到期时抛 `TimeoutError`。
 - 重试：`retry()` 仅对 `failed` 任务可用，创建新任务（新 `task_id`，`retry_of` 指向原任务）；不支持 pause/resume。
-- 发布失败：不得返回成功；KnowEdge 内部对三数据集按 doc_id 采用 delete-then-write（先 `delete_by_query` 再 `index`/`bulk`），保证同一文档旧数据被整体替换，不会残留半截新版本。
-- 回调失败：不允许破坏建树结果；runtime 记录观察器错误并继续任务。
+- 发布失败：不得返回成功；DbClient 必须将四数据集和 current pointer 的单次 `bulk()` 全量提交或整体回滚。
+- 回调失败：不允许破坏业务结果；RunCallback 是 best-effort 观察接口，重要审计数据应由调用方自行可靠落库。
 
 ### 8.2 异常类型与信息脱敏
 
-任务异常是 runtime 归一化后的异常类型（携带稳定 `code` 与脱敏 `message`），不要求调用方依赖异常 `message` 文本分支判断——程序分支应按异常类型/`code`，不按措辞。约束异常 `message` 与 `TaskEvent.payload`：
+`TaskHandle.result()` / `aresult()` 主要重新抛出任务保存的原始异常；部分 Query 引擎失败会在边界包装为 `RuntimeError` 并保留 cause。当前公共 SDK 不承诺所有异常都带统一稳定 `.code`。约束异常消息与 `TaskEvent.payload`：
 
 - `message` 必须是可安全展示的脱敏摘要，不保证跨版本措辞稳定，不得用作程序分支依据。
 - 供应商侧稳定错误码（若有）只保存归一化标识，不保存原始响应正文。
@@ -1690,7 +1709,7 @@ Build 与 Query 不携带终端错误 DTO：`BuildResult` 无 `error` 字段、`
 
 **Q3：SDK 能否关闭向量索引？**
 
-不能。SDK Build 固定 `build_vectors=True`：必须生成向量并通过 `DbClient` 完成三数据集发布。`embedding_client`、`db_client`、`file_system` 均为必需依赖（见 3.2/4.1），缺一在提交阶段直接报错，不创建降级成功结果。build 始终把 chunk embedding 写入 `section_chunks`，并在写入完成、可检索后才返回 `status="completed"`。
+不能。SDK Build 固定 `build_vectors=True`：必须生成向量并通过一次 `DbClient.bulk()` 原子发布四个逻辑数据集。`embedding_client`、`db_client`、`fs_client` 均为必需依赖；向量数量或可检索性未被 receipt 证明时不会返回成功。
 
 **Q4：任务支持暂停后继续吗？**
 
@@ -1698,7 +1717,7 @@ Build 与 Query 不携带终端错误 DTO：`BuildResult` 无 `error` 字段、`
 
 **Q5：失败重试是否复用 task_id？**
 
-不复用。重试创建新任务，retry_of 指向原任务；原任务、结果和事件保持不可变。
+不复用。重试创建新任务，retry_of 指向原任务；原任务的状态、异常和事件保持不变。
 
 **Q6：TaskHandle.cancel 与 task.progress 有什么区别？**
 
@@ -1706,7 +1725,7 @@ Build 与 Query 不携带终端错误 DTO：`BuildResult` 无 `error` 字段、`
 
 **Q7：能否立即终止已经发出的 LLM/VLM HTTP 请求？**
 
-取决于注入的模型 Provider 是否支持请求级 abort。runtime 保证调用前后和阶段边界检查取消；支持 abort 的适配器可立即中断，否则需要等当前外部调用返回或超时。
+当前公共 `ChatClient` / `EmbeddingClient` 没有 request-abort hook。runtime 会在阶段边界和外部调用前后检查取消；已经发出的请求通常需要等待返回或超时。
 
 **Q8：为什么不再要求 OpenAI-compatible client？**
 
@@ -1714,21 +1733,19 @@ OpenAI 形状是某类 transport 协议，不应成为 KnowEdge SDK 的隐性 AB
 
 **Q9：数据库接口限定哪种后端？**
 
-当前 SDK 注入方案以 ES/OpenSearch 为默认后端：下游实现 `DbClient`（5 个标准 DB 原语，方法名沿用 ES/OpenSearch 风格），建树写 `document_trees`/`document_sections`/`section_chunks` 三个逻辑数据集，问答主路径从 `document_trees` 取整树重建。三数据集 mapping 与数据集名见[七、DB 存储结构](#七db-存储结构)。`DbClient` 的方法名是契约层稳定的，但默认后端可替换——其他兼容 DB 后端由下游在 wrapper 里适配同名方法（`index`/`get`/`search`/`bulk`/`delete_by_query`）即可接入，KnowEdge 不感知具体后端。当前版本**不在 `ClientConfig` 暴露更高存储抽象**——`db_client` 直接以 DB 原语注入，不预留 `TreeStore`/`KnowledgeAccessProvider` 之类的高层领域端口字段。
-
-若后续要冻结面向领域记录的高层存储端口（非本版契约），其形态预计为**领域记录级**而非 DB 原语级：端口方法面向"对一份已建好的树执行什么存储动作"（如 upsert_tree / upsert_sections / upsert_chunks / delete_document / get_tree / list_answer_ready_ids），记录在边界处已定型，后端只负责持久化/检索，不做字段塑形、scope 过滤、查询 DSL 构造；不包含显式发布/暂存/提升原语，原子性由后端自管（delete-then-write、关系库事务等）。这样 DB 路径当前的简单性（下游只写 ~20 行 5 原语转发）不回退，换库时实现方实现上述领域方法即可，不必对抗 `bulk`/`search` 等当前后端特有的原语。
+不限定，也没有默认后端。`DbClient` 的五个方法名和签名稳定，但 query、action、search envelope 与 `BulkReceipt` 都是数据库中立协议。调用方可映射到 ES/OpenSearch、关系数据库、每租户 schema/table、alias 或 RLS；四个逻辑数据集见[七、DB 存储结构](#七db-存储结构)。
 
 **Q10：取消时由谁清理半成品？**
 
-由 KnowEdge 内部 `DbTreeStore` 的 delete-then-write 保证：每个文档的每张索引按 `doc_id` 先 `delete_by_query` 再写新记录，旧数据被整体替换，不会残留半截新版本。不能要求调用方在日志 callback 中解析事件并手工删除半成品。
+Build 在发布前使用 CacheClient 暂存投影；发布时只调用一次 `DbClient.bulk()`。DbClient 必须全量提交或整体回滚，Runtime 随后清理任务暂存数据，不要求调用方从 callback 解析事件手工清理。
 
 **Q11：document_ids=None 时答哪些文档？**
 
-由 `DbTreeStore.list_answer_ready_ids(scope)` 构造 ES query（`status=answer_ready AND summary_status=ready` + scope 过滤）调 `db_client.search`，再由 runtime 校验数量（≤500）和稳定顺序。
+SDK 从当前 tenant-bound DbClient 的可见范围查询 `record_type=current` 且 answer-ready 的文档，最多 500 个并保持稳定顺序。SDK 不接收或解释 `scope`。
 
 **Q12：ANSWER 与 CANDIDATE 如何区分？**
 
-两档返回同一个 SdkQueryResult。看 result.output 或 result.status；CANDIDATE 档 answer 为空串且 citations 为空列表。
+两档返回同一个 SdkQueryResult。看 result.output 或 result.status；CANDIDATE 档 answer 为空串且 citations 为空 tuple。
 
 **Q13：如何获取“答案真正引用的候选”？**
 
@@ -1738,29 +1755,29 @@ OpenAI 形状是某类 transport 协议，不应成为 KnowEdge SDK 的隐性 AB
 
 不是。TaskHandle/runtime 状态机是真源；回调只是观察器。回调失败不能改变业务任务终态。
 
-**Q15：三数据集的写入粒度是否完全冻结？**
+**Q15：四个逻辑数据集的写入粒度是否完全冻结？**
 
-本文件冻结的是高层语义：按 doc_id delete-then-write 写 `document_trees`/`document_sections`/`section_chunks` 三个逻辑数据集、按 scope 读取、列 answer-ready 文档、按 doc_id 删除文档。具体批量大小、`bulk` 分片、`_source` 投影、analyzer（如 `ik_max_word`）和字段重命名可在 `DbClient` wrapper 内进一步细化，但不得改变本文件的 build/query 业务入参与结果 DTO。
+本文件冻结四个逻辑数据集和单次原子发布语义。DbClient 可以自行决定物理批量、表/index、字段映射和租户隔离，但必须恢复标准记录与 search envelope，并保证 `bulk()` 全有或全无。
 
 **Q16：扫描件 PDF 建树的视觉能力如何注入？**
 
-分两个注入点，均为条件必填：**页面 VLM 识别**（整页→block 列表，block 级）走 `ClientConfig.vlm_client`（`VlmPageRecognizer` 协议，见 3.3）；**TOC 视觉抽取 + agentic 问答视觉**（一次 vision chat→文本，文本级）走 `ClientConfig.vision_client`（`ChatClient` 协议）。两者形状不同构不共用。对应分支未注入所需实例时提交阶段报错，不回退到 `chat_client`、不静默降级。各实例可与 `chat_client` 连接不同 endpoint、使用不同模型。下游适配器实现示例见[十、VLM 访问下游适配器示例](#十vlm-访问下游适配器示例)。VLM 调用使用与普通模型调用相同的取消检查、进度事件和日志出口。
+扫描件的**页面版面识别**走 `ClientConfig.vlm_client`（`VlmPageRecognizer` 协议，见 3.3），连接用户部署的 Omni 模型并返回带坐标的 block 列表；TOC 视觉抽取与 agentic 问答视觉是普通多模态 chat，通过 `ClientConfig.chat_client` 的 `image_inputs` 与 `request_kind` 承载。两者输出形状和职责不同，不共用实例，也不存在独立的 vision ChatClient 注入点。下游适配器实现示例见[十、VLM 访问下游适配器示例](#十vlm-访问下游适配器示例)。
 
 **Q17：结构化输出校验失败后重试多少次？**
 
-每个逻辑模型请求先执行一次初始生成，随后最多进行两次修复重试，即最多三次模型调用。任意一次校验成功即停止；两次修复后仍无效，任务以 `structured_output_invalid` 失败。每次调用均计入 usage 和预算。
+公共 SDK 不冻结统一重试次数或统一 `structured_output_invalid` 错误码。具体阶段按自身校验策略处理，最终失败通过 TaskHandle 异常语义暴露。
 
-**Q18：delete-then-write 是否要求跨数据集 ACID 事务？**
+**Q18：单次 bulk 是否要求跨数据集原子性？**
 
-不要求。三数据集按 doc_id delete-then-write（先 `delete_by_query` 再 `index`/`bulk`）不是跨数据集物理 ACID 事务，而是业务可见性上的整体替换语义：同一文档的 `document_trees`/`document_sections`/`section_chunks` 旧记录被整体清掉再写新记录，不会新旧混读。问答主路径只读 `document_trees` 一个数据集，其余主要供检索工具消费，弱一致性窗口不影响取树重建。
+要求等价的全有或全无语义。Runtime 对一个 Build 只调用一次 `DbClient.bulk()`；实现可以使用数据库事务、generation table/index 加原子指针或 alias swap，但不能返回部分成功 receipt。
 
 **Q19：SDK 集成方现在是否需要实现 TaskExecutor？**
 
-不需要。`TaskExecutor` 仍是未冻结的开放项，首轮集成必须省略 `ClientConfig.task_executor` 或传入 `None`，由 SDK 使用默认进程内执行器。自定义线程池与分布式任务平台是否使用同一扩展协议，将在执行范围、序列化、状态持久化和远程取消边界确定后另行冻结。
+不需要，而且当前 `ClientConfig` 没有 `task_executor` 字段。SDK 使用自己的进程内 TaskRuntime。
 
 **Q20：Build 与 Query 失败为什么不通过结果 DTO 暴露错误对象？**
 
-失败/取消不产生 `BuildResult`/`SdkQueryResult`。执行期失败（Provider 调用、解析、结构校验、发布等）由 runtime 归一化为任务异常，调用 `TaskHandle.result()` / `aresult()` 时**原样重新抛出**；`TaskHandle.exception()` 可不重抛地查看终态异常。这样成功路径的结果 DTO 保持收窄（只装成功终态数据），异常路径的失败上下文（阶段、Provider 类别等）通过异常携带，不污染成功 DTO。
+失败/取消不产生 `BuildResult`/`SdkQueryResult`。`TaskHandle.result()` / `aresult()` 主要重新抛出保存的任务异常；部分 Query 引擎失败会包装为带 cause 的 `RuntimeError`。`TaskHandle.exception()` 可不重抛地查看终态异常。
 
 **Q21：Provider 调用失败时 result() 是否抛异常？**
 
@@ -1774,7 +1791,7 @@ OpenAI 形状是某类 transport 协议，不应成为 KnowEdge SDK 的隐性 AB
 
 ## 十、VLM 访问下游适配器示例
 
-扫描件 PDF 建树时，视觉能力分两个注入点（均为条件必填）：页面 VLM 识别走 `ClientConfig.vlm_client`（`VlmPageRecognizer`，block 级），TOC 视觉抽取 + agentic 问答视觉走 `ClientConfig.vision_client`（`ChatClient`，文本级）。下游实现适配器（不再以凭据三件套注入）。本节给出两套适配器的实现示例与注入写法。SDK 公共 Protocol 为 `ChatClient`/`EmbeddingClient`/`VlmPageRecognizer`/`DbClient`/`FileSystem`/`CacheSystem`/`RunCallback`（见 3.3/3.4/3.6/3.7）。
+本章区分两类形状不同的模型调用：Omni 扫描件页面版面识别走 `ClientConfig.vlm_client`（`VlmPageRecognizer`，整页→block 列表）；TOC 视觉抽取与 agentic 问答视觉属于普通多模态 chat，仍走唯一的 `ClientConfig.chat_client`（image + prompt→文本）。下游实现各自的适配器，不再以凭据三件套注入。
 
 ### 10.1 页面 VLM 识别（`VlmPageRecognizer` 实现，block 级）
 
@@ -1898,43 +1915,49 @@ class ApplicationVlmRecognizer:
 - **失败语义**：`recognize_page` 失败返回空 list、`recognize_region` 返回空串，均不抛异常（对齐 `_mineru_two_step` 的 try/except 兜底，`vlm_recognize.py:313-317`）。
 - **构造期失败**：`MinerUClient` 构造失败（网关不可达、`/v1/models` 不符）不抛，置 `_unavailable`，运行时 recognize 调用返回空，由 `VLMRecognize` 跳过该页（对齐 `vlm_recognize.py:154-162`）。
 
-### 10.2 TOC 视觉抽取（vision 版 `ApplicationChatAdapter`，文本级）
+### 10.2 TOC 视觉抽取（`ApplicationChatAdapter` 内部路由，文本级）
 
-TOC 视觉抽取是一次 vision chat：输入 `image + prompt`，输出文本，与 `ChatClient.complete` 的 `ChatRequest`/`ChatResponse` 1:1 同构。复用 `ChatClient` 协议，不新造协议。
+TOC 视觉抽取是一次多模态 chat：输入 `image + prompt`，输出文本，与 `ChatClient.complete` 的 `ChatRequest`/`ChatResponse` 1:1 同构。SDK 通过 `image_inputs` 和 `request_kind="vision_extraction"` 表达职责；下游可在同一个 `ApplicationChatAdapter` 内把这类请求路由到独立的多模态模型或 endpoint，不新增第二个 ClientConfig 注入点。
 
 ```python
-class ApplicationTocVisionClient:
-    """下游把 VLM 网关适配成 KnowEdge 的 vision chat 契约，供 TOC 视觉抽取。"""
+class ApplicationChatAdapter:
+    """Adapt text and multimodal model routes to one KnowEdge ChatClient."""
 
-    def __init__(self, vlm_gateway, *, model: str):
-        self._gateway = vlm_gateway
-        self._model = model
+    def __init__(self, text_gateway, multimodal_gateway):
+        self._text_gateway = text_gateway
+        self._multimodal_gateway = multimodal_gateway
 
     def complete(self, request: ChatRequest) -> ChatResponse:
-        prompt = request.messages[-1]["content"]
-        image = request.image_inputs[0]
-        resp = self._gateway.vision_complete(
-            model=self._model, prompt=prompt, image=image,
+        gateway = (
+            self._multimodal_gateway
+            if request.request_kind == "vision_extraction"
+            else self._text_gateway
         )
-        return ChatResponse(
-            content=resp.text, tool_calls=None, finish_reason="stop",
-            usage={}, model_id=self._model,
+        response = gateway.complete(
+            messages=request.messages,
+            image_inputs=request.image_inputs,
+            tools=request.tools,
+            tool_choice=request.tool_choice,
+            response_format=request.response_format,
+            max_output_tokens=request.max_output_tokens,
+            request_kind=request.request_kind,
+            request_id=request.request_id,
         )
+        return convert_chat_response(response)
 ```
 
 ### 10.3 注入
 
-扫描件 PDF 建树的视觉能力分两套注入：`ApplicationVlmRecognizer`（10.1）注入 `vlm_client`（页面 VLM 识别，block 级），`ApplicationTocVisionClient`（10.2）注入 `vision_client`（TOC 视觉抽取 + agentic 问答视觉，文本级）。下游适配器自持凭据，不再以凭据三件套注入。
+`ApplicationChatAdapter` 作为唯一的 `chat_client`，可在内部一对多路由文本与多模态模型；`ApplicationVlmRecognizer` 单独作为 `vlm_client`，只承担 Omni 扫描件页面版面识别。下游适配器自持凭据。
 
 ```python
 client = KnowEdgeClient(ClientConfig(
-    chat_client=injected_chat_client,
+    chat_client=ApplicationChatAdapter(text_gateway, multimodal_gateway),
     embedding_client=injected_embedding_client,
     db_client=injected_db_client,
-    file_system=injected_file_system,                       # 持久对象存储（OBS/S3/本地）
-    vlm_client=ApplicationVlmRecognizer(...),          # 页面 VLM 识别（block 级）
-    vision_client=ApplicationTocVisionClient(...),      # TOC 视觉抽取 + agentic 问答视觉（文本级）
-    cache_system=None,                                  # 不传则用内置 MemoryCache
+    fs_client=injected_file_system,                    # 持久对象存储（OBS/S3/本地）
+    vlm_client=ApplicationVlmRecognizer(...),          # Omni 页面版面识别（block 级）
+    cache_client=None,                                 # 不传则用内置 MemoryCache
 ))
 ```
 
@@ -1944,4 +1967,4 @@ client = KnowEdgeClient(ClientConfig(
 
 ## 附录 A：图片落地与读取
 
-> 建树过程中的图片（PyMuPDF 自生图、VLM 裁剪图）是终端产物，落地与读取通过注入的存储契约完成，**不再由 `image_storage`/`cache_dir` 的 scheme 字符串决定**（这些字段已从 `ClientConfig` 移除）。持久图片走 `FileSystem`（`write_bytes` 落 `FileRef`，`read_bytes` 读回），任务期临时图片走 `CacheSystem`（`put` 落 `CacheRef`，`get` 读回，消费完即释放）。具体实现细节属 KnowEdge 内部，非对外契约。
+> 建树过程中的图片（PyMuPDF 自生图、VLM 裁剪图）是终端产物，落地与读取通过注入的存储契约完成，**不再由 `image_storage`/`cache_dir` 的 scheme 字符串决定**（这些字段已从 `ClientConfig` 移除）。持久图片走 `FsClient`（`write_bytes` 落 `FileRef`，`read_bytes` 读回），任务期临时图片走 `CacheClient`（`put` 落 `CacheRef`，`get` 读回，消费完即释放）。具体实现细节属 KnowEdge 内部，非对外契约。
