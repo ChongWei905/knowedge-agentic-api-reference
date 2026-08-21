@@ -510,7 +510,9 @@ class ClientConfig:
 >
 > 注入实例默认由调用方持有生命周期。关闭 KnowEdgeClient 只关闭 SDK 内部的任务运行时，不会关闭外部共享的模型、DB、FS 或连接池实例。
 >
-> ClientConfig **不暴露**任务执行器、物理索引名、租户字段映射、`cache_dir`/`image_storage` 路径或 `omni` 扫描件内部子配置。逻辑数据集名由 SDK 固定，物理拓扑与租户绑定由 `DbClient` 实现负责。
+> **多租户安全边界**：同一个 `KnowEdgeClient` 中注入的 `db_client`、`fs_client` 和自定义 `cache_client` 必须预先绑定到同一个 tenant/workspace 安全域。SDK 不接收动态租户 `scope`，也无法检查三个 Client 是否绑定一致；误用未隔离的全局 Client 可能造成跨租户或跨 workspace 的读取、覆盖、列举或删除。多租户服务应通过 Factory 为每个 tenant/workspace 创建轻量绑定包装器，底层连接池和网络 Client 仍可共享。
+>
+> ClientConfig **不暴露**任务执行器、物理索引名、租户字段映射、`cache_dir`/`image_storage` 路径或 `omni` 扫描件内部子配置。逻辑数据集名由 SDK 固定，物理拓扑与 tenant/workspace 绑定由调用方的 DbClient、FsClient 和自定义 CacheClient 实现负责。
 
 普通多模态 LLM 调用统一走 `chat_client`；同一适配器可依据 `ChatRequest.request_kind` 在内部路由到不同模型或 endpoint。`vlm_client` 仅用于 Omni 扫描件页面版面识别，输出 block 列表，不承担 TOC/问答的普通 vision chat。
 
@@ -712,6 +714,31 @@ class DbClient(Protocol):
         ...
 ```
 
+`BulkReceipt` 是 SDK 公开的 `TypedDict`。实现方不需要继承或重新定义它，只需要让 `bulk()` 返回满足下列结构的 mapping：
+
+```python
+from typing import Literal, TypedDict
+
+
+class _RequiredBulkReceipt(TypedDict):
+    acknowledged: Literal[True]
+    errors: Literal[False]
+    affected: int
+
+
+class BulkReceipt(_RequiredBulkReceipt, total=False):
+    """Confirm one successfully committed atomic Build publication."""
+
+    transaction_id: str
+    published_vector_count: int
+    vector_index_id: str
+    vector_searchable: bool
+```
+
+其中 `acknowledged=True`、`errors=False` 和非负的 `affected` 始终必填；当本次 Build 发布了向量时，`published_vector_count` 必须与 Build manifest 中的向量数一致，且 `vector_searchable` 必须为 `True`。`transaction_id` 是可选的非空事务/发布追踪标识；`vector_index_id` 是可选的非空物理向量索引、表或世代标识，二者不能混用。
+
+`BulkReceipt` 只表示完整成功。实现方无法原子提交全部 action，或无法确认已发布的向量可供后续 Query 检索时，必须回滚并抛出异常，不能返回部分成功回执，也不能返回 `acknowledged=False` 或 `errors=True`。
+
 适配器需要把 `{"filters": ..., "order_by": ...}` 翻译成物理查询，把物理结果恢复成 `{"total": ..., "hits": [{"id": ..., "source": ...}]}`。`bulk()` action 使用 `operation/index/id/body/query` 字段；不能直接返回 `helpers.bulk()` 的 tuple。
 
 下游实现骨架：
@@ -800,7 +827,7 @@ client = KnowEdgeClient(ClientConfig(
 
 > `DbClient` 只依赖 SDK 公共契约，不依赖 KnowEdge core。它负责把标准记录、中立 query/action 翻译到物理数据库，并把结果恢复为标准 envelope；字段映射、物理路由和租户隔离都属于该适配层。
 >
-> **租户边界**：SDK 不定义 `workspace_id`、`owner_id` 或其他租户字段，也不接收动态 `scope`。调用方应注入 tenant-bound DbClient，并在 `index`/`bulk`/`delete_by_query`/`get`/`search` 五个方法中保持一致隔离。
+> **租户与 workspace 边界**：SDK 不定义 `workspace_id`、`owner_id` 或其他隔离字段，也不接收动态 `scope`。调用方应注入已绑定 tenant/workspace 的 DbClient，并在 `index`/`bulk`/`delete_by_query`/`get`/`search` 五个方法中执行同一隔离规则；可以映射到独立数据库、schema、表、索引/alias，或由适配器统一注入过滤/RLS 条件。
 >
 > **物理拓扑**：逻辑数据集固定为 `document_trees`、`document_pages`、`document_sections`、`section_chunks`。表、索引、schema、alias、分片和向量参数由 DbClient/bootstrap 自行决定，SDK 没有默认数据库后端。
 
@@ -836,6 +863,7 @@ class FsClient(Protocol):
 - **只承载显式持久化对象**：当前 SDK 不自动保存原始 `input_bytes`；显式 `output_json` 和 debug artifact 才写入 FS。任务临时数据走 `CacheClient`。
 - **无能力 preflight**：不支持或失败的操作在调用时抛异常并附可用原因，不做前置能力探测。
 - **bucket/endpoint/凭据**由实现自持，`ClientConfig` 只收 `fs_client` 实例。
+- **tenant/workspace 隔离由实现负责**：绑定包装器应把所有 object key 限制在当前安全域的 bucket 或物理前缀下，并对 `read_bytes`/`write_bytes`/`list`/`exists`/`delete` 五个方法应用同一边界；不能仅依赖调用方传入的 `FileRef.key` 或前缀是正确的。
 - **不提供高层组合原语**：无批量写、无 append。要批量是调用方循环 `write_bytes`，要 append 是调用方 `read_bytes`+拼+`write_bytes`。避免在基本原语层泄漏对象存储没有的能力。
 
 #### 输入与导出的 FS 落点
@@ -871,6 +899,7 @@ class CacheClient(Protocol):
 
 - **只承载 task-scoped staging**——同一任务内阶段间传递的临时字节。
 - **普通用户不需实现**：未注入 `cache_client` 时 SDK 使用内置 `MemoryCache`。
+- **自定义实现必须隔离 tenant/workspace**：若注入 Redis 等共享 CacheClient，应由绑定包装器使用独立实例、数据库或物理 key namespace 隔离当前安全域，并让 `get`/`put`/`list`/`exists`/`delete`/`delete_prefix` 六个方法遵守同一边界，尤其不能让 `list` 或 `delete_prefix` 越界。内置 `MemoryCache` 由 Runtime 按 attempt 建立私有作用域，无需调用方配置租户前缀。
 - **内部阶段在数据消费完后立即释放**；返回的 handle 在所属阶段释放前可读，但调用方不得假设它存活到 Build/Query attempt 结束。
 - **attempt 终态只做兜底清理**：仅在异常、取消或遗漏情况下对 task 前缀做清理，不构成正常路径。
 - **不提供跨进程恢复或持久事实语义**：条目可被驱逐、从不作为持久真相。显式持久输出和 debug artifact 必须用 `FsClient`，不用此接口。
@@ -1167,7 +1196,7 @@ class SdkQueryResult:
 | source_kind | str | node / page |
 | document_id | str | 文档 ID |
 | document_name | str | 文档名 |
-| section_id | str | 候选所属章节 ID，形式为 `{document_id}#{node_id}`；与 §7.2 `document_sections`/`section_chunks` 的 `section_id` 对齐，用于把候选定位到文档结构树的具体节点 |
+| section_id | str | 候选所属 Section ID；存在时与 §7.3 `document_sections.section_id` 对齐。部分 node/page 证据不提供该字段时为空串 |
 | node_id | str | 节点 ID |
 | title | str | 节点标题 |
 | title_path | str | 标题路径 |
@@ -1303,6 +1332,42 @@ class TaskHandle(Generic[T]):
 
 `TaskLog` 字段为 `sequence`、`level`、`message`、`fields`、`timestamp`。
 
+#### 打印任务日志
+
+`logs()` 返回的是调用时已经产生的日志快照。虽然返回类型是 `tuple`，仍可直接使用 `for` 遍历。任务进入终态后，一次性打印全部日志：
+
+```python
+try:
+    result = task.result()
+finally:
+    for log in task.logs():
+        print(
+            f"[{log.timestamp}] "
+            f"{log.level.upper()} "
+            f"{log.message} "
+            f"{dict(log.fields)}"
+        )
+```
+
+需要在任务运行期间实时打印时，应消费持续到终态的事件流，并筛选 `event_type == "log"`：
+
+```python
+for event in task.events():
+    if event.event_type != "log":
+        continue
+
+    print(
+        f"[{event.timestamp}] "
+        f"{event.payload['level'].upper()} "
+        f"{event.payload['message']} "
+        f"{dict(event.payload.get('fields', {}))}"
+    )
+
+result = task.result()
+```
+
+异步调用使用同样的筛选方式，将 `for event in task.events()` 换为 `async for event in task.astream_events()`，最后调用 `await task.aresult()`。如果采用轮询而非事件流，可保存最后一个 `TaskLog.sequence`，下次调用 `task.logs(after_sequence=last_sequence)` 只取新增日志。
+
 **同步 vs 异步成对**：`result()`/`aresult()`、`events()`/`astream_events()` 是两对同步/异步等价接口。同步路径用 `submit_*` + `events()` + `result()`；asyncio 路径用 `submit_*` + `astream_events()` + `await aresult()`。`submit_build`/`submit_query` 本身是同步立即返回的，两条路径都从它起步。**不提供 pause/resume。**
 
 任务状态：
@@ -1419,202 +1484,115 @@ DbClient 使用四个稳定逻辑数据集。这些名称不是物理表或索�
 
 页、章节和分块记录都携带 `document_id`、`document_revision_id`、`tree_id`；页记录还包含 `physical_page`、`text`、`text_sha256`，chunk 向量包含 `embedding`、`dimensions`、`embedding_model`。
 
-<details>
-<summary>历史 ES mapping 草案（仅供迁移参考，不属于当前 SDK 标准记录）</summary>
+四类 ID 的职责不同：
 
-> 下列 7.1/7.2 mapping 来自旧版三数据集设计，字段和物理 ES 配置不构成当前冻结契约；新接入请以 DbClient 收到的标准 body/query/action 为准。
-
-### 7.1 document_trees 索引（★ 问答主路径取树来源）
-
-```json
-{
-  "mappings": {
-    "properties": {
-      "doc_id": { "type": "keyword" },
-      "tree_id": { "type": "keyword" },
-      "document_revision_id": { "type": "keyword" },
-      "document_sha256": { "type": "keyword" },
-      "tree_sha256": { "type": "keyword" },
-      "root_container_key": { "type": "keyword" },
-      "root_payload": { "type": "object", "enabled": false },
-      "canonical_sha256": { "type": "keyword" },
-      "canonical_size_bytes": { "type": "long" },
-      "node_count": { "type": "integer" },
-      "created_at": { "type": "date" },
-      "input_type": { "type": "keyword" },
-      "document_name": {
-        "type": "keyword",
-        "fields": { "text": { "type": "text", "analyzer": "ik_max_word" } }
-      },
-      "tree_payload": { "type": "object", "enabled": false },
-      "status": { "type": "keyword" },
-      "summary_status": { "type": "keyword" },
-      "workspace_id": { "type": "keyword" },
-      "owner_id": { "type": "keyword" }
-    }
-  }
-}
-```
-
-| 字段 | 必需 | 说明 |
+| ID | 含义 | 生命周期 |
 |---|---|---|
-| doc_id | 是 | 文档 ID，DB 文档 `_id`；问答侧按它取树 |
-| tree_id | 是 | 树 ID |
-| document_revision_id | 否 | 修订 ID |
-| document_sha256 | 否 | 源文档 sha256 |
-| tree_sha256 | 是 | 树 payload sha256；问答侧取树后校验 |
-| root_container_key | 是 | 根容器键，`structure`（文档原生结构树）或 `result`（build 产物树）；与 SQL `document_trees.root_container_key` 对齐，`CHECK (root_container_key IN ('structure','result'))` |
-| root_payload | 是 | 树级元数据（去掉根节点列表后的部分，如 `doc_name`/`build_mode`/`routing_profile`）；`object, enabled:false` 不索引只存。对应 SQL `document_trees.root_payload JSONB` |
-| canonical_sha256 | 是 | 整棵树的 canonical JSON sha256（`sort_keys=True`、紧凑分隔符、`allow_nan=False`），存取 round-trip 完整性校验用；对应 SQL `document_trees.canonical_sha256` |
-| canonical_size_bytes | 是 | canonical JSON 字节数；对应 SQL `document_trees.canonical_size_bytes BIGINT CHECK (>= 0)` |
-| node_count | 是 | 树节点总数；对应 SQL `document_trees.node_count INTEGER CHECK (>= 0)` |
-| created_at | 是 | 树创建时间戳；对应 SQL `document_trees.created_at TIMESTAMPTZ DEFAULT now()` |
-| input_type | 否 | `pdf`/`markdown` |
-| document_name | 是 | 文档名 |
-| tree_payload | 是 | **完整嵌套树 dict**（含节点正文 + `routing_profile`/`display_page_by_physical_page`，结构见 7.4）；`object, enabled:false` 不索引只存 |
-| status | 是 | 修订状态，问答侧只取 `answer_ready`（其他：`processing`/`failed`） |
-| summary_status | 是 | 摘要状态，问答侧只取 `ready`（其他：`pending`/`failed`） |
-| workspace_id | 否 | 多租户：工作空间 ID；单租户留空。由 `DbTreeStore` 从 `scope` 写入，问答侧按 scope 过滤 |
-| owner_id | 否 | 多租户：所有者 ID；单租户留空。由 `DbTreeStore` 从 `scope` 写入，问答侧按 scope 过滤 |
+| `document_id`（公开结果中也写作 `doc_id`） | 调用方可复用的逻辑文档身份 | 同一文档多次 Build 可保持不变 |
+| `document_revision_id`（`BuildResult.revision_id`） | 一次成功 Build 发布出的不可变文档版本 | 每次 Build 生成新值；关联该版本的 Tree、Page、Section 和 Chunk |
+| `tree_id` | 该 Revision 中树实例的身份，用于校验四个数据集属于同一棵树 | 当前每次 Build 生成新值 |
+| `task_id` | 一次 Build/Query 执行尝试 | 每次提交或重试生成新值 |
 
-> `root_container_key`/`root_payload`/`canonical_sha256`/`canonical_size_bytes`/`node_count`/`created_at` 六字段与 SQL `document_trees` 表对齐；`tree_payload` 是 DB 侧的整树冗余 blob（问答主路径取树来源），与 `root_payload`/节点行（见 [7.2](#72-document_sections--section_chunks-数据集检索工具展示用)）信息重叠但形态不同——问答走 `tree_payload` 一次性取整树重建，结构化检索/展示走 `document_sections` 节点行。`canonical_sha256` 与 `tree_sha256` 均为树完整性校验值，前者面向 SQL 存取 round-trip、后者面向 DB 对外契约。
+用户提交 Build 时不传 `revision_id`；SDK 自动生成。Query 通常只接收 `document_id`，Runtime 先读取 current pointer 得到当前 `document_revision_id`，再锁定该 Revision 的 Tree 和 Page。`document_revision_id` 不是 `BulkReceipt.transaction_id`，也不是 `vector_index_id`。
 
-示例数据：
+以下字段描述的是 `DbClient.bulk()` 的标准 `index` action 中 `body` 的内容；action 的 `id` 是独立逻辑主键，不包含在 `body` 中。适配器可以重命名物理字段，但从 `get()`/`search()` 返回时必须恢复成这里的标准名称。SDK 不写入 `workspace_id`、`owner_id` 或其他租户字段，隔离由 tenant/workspace-bound DbClient 在物理层统一完成。
 
-```json
-{
-  "doc_id": "7f3c1a2e-8b4d-4e1f-9c2a-3b5d6e7f8a9b",
-  "tree_id": "t1c2b3a4-0000-4ccc-9ccc-000000000001",
-  "document_revision_id": "r2d3e4f5-0000-4ddd-adddd-000000000001",
-  "document_sha256": "a1b2...e1f2",
-  "tree_sha256": "f1e2...f1e2",
-  "root_container_key": "structure",
-  "root_payload": { "doc_name": "WALMART_2024Q1_10Q.pdf", "build_mode": "default", "routing_profile": {"strategy": "auto"} },
-  "canonical_sha256": "9a8b...c3d4",
-  "canonical_size_bytes": 84210,
-  "node_count": 137,
-  "created_at": "2026-08-14T03:21:07Z",
-  "input_type": "pdf",
-  "document_name": "WALMART_2024Q1_10Q.pdf",
-  "tree_payload": { "...见 7.4..." },
-  "status": "answer_ready",
-  "summary_status": "ready",
-  "workspace_id": "ws-tenant-a",
-  "owner_id": "user-001"
-}
-```
+### 7.1 `document_trees`
 
-### 7.2 document_sections / section_chunks 数据集（检索工具/展示用）
+该数据集同时保存可变 current pointer 和不可变 Revision Tree。一次 Build 先写 Revision，最后更新 current pointer；旧 Revision 保留。
 
-`document_sections`（文档树节点行，**含完整节点正文 `text`**，承担结构化检索/按节点定位/父子遍历职责）和 `section_chunks`（检索分块，含 embedding）。这两个数据集是 agentic 路径的"出口"——build 写完给检索工具/前端用，问答主路径本身只读 `document_trees`。
-
-`document_sections` mapping：
-
-```json
-{
-  "mappings": {
-    "properties": {
-      "section_id": { "type": "keyword" },
-      "parent_id": { "type": "keyword" },
-      "doc_id": { "type": "keyword" },
-      "node_id": { "type": "keyword" },
-      "title": { "type": "text", "analyzer": "ik_max_word",
-                 "fields": { "keyword": { "type": "keyword" } } },
-      "depth": { "type": "integer" },
-      "summary": { "type": "text", "analyzer": "ik_max_word" },
-      "title_path": { "type": "text", "analyzer": "ik_max_word",
-                      "fields": { "keyword": { "type": "keyword" } } },
-      "page_index": { "type": "integer" },
-      "is_leaf": { "type": "boolean" },
-      "text": { "type": "text", "analyzer": "ik_max_word" },
-      "images": { "type": "object", "enabled": false },
-      "content_segments": { "type": "object", "enabled": false }
-    }
-  }
-}
-```
-
-| 字段 | 必需 | 说明 |
+| 记录 | action `id` | 标准 body 字段 |
 |---|---|---|
-| section_id | 是 | section 主键，DB 文档 `_id`；`{doc_id}#{node_id}`，反查用它 |
-| parent_id | 是 | 父 section_id；根节点为 `null` |
-| doc_id | 是 | 所属文档 ID |
-| node_id | 是 | 文档内先序编号，与 `document_trees.tree_payload` 节点的 `node_id` 对应 |
-| title | 是 | 节点标题；`text` 子字段分词检索，`keyword` 子字段精确匹配/聚合 |
-| depth | 是 | 树层级，根为 `0` |
-| summary | 是 | 节点摘要，可为空串 |
-| title_path | 是 | 标题路径；同样 `text`+`keyword` 双字段 |
-| page_index | 否 | 来源物理页码 |
-| is_leaf | 是 | 是否叶子节点 |
-| text | 是 | **节点完整正文**；agent `read_nodes` 读的就是它 |
-| images | 否 | 关联图片元数据；`enabled:false` 不索引只存 |
-| content_segments | 否 | **精确片段 sidecar**：按 `node_id` 分组的有序片段数组，每片含 `segment_id`/`segment_index` 等；默认空数组 `[]`，`enabled:false` 不索引只存。对应 SQL `document_sections.content_segments JSONB NOT NULL DEFAULT '[]'`，供精确片段定位/对齐用 |
+| current pointer | `current:{document_id}` | `record_type="current"`、`document_id`、`document_revision_id`、`tree_id`、`tree_record_id`、`tree_sha256`、`status="answer_ready"`、`summary_status="ready"` |
+| Revision Tree | `revision:{document_revision_id}` | `record_type="revision"`、`task_id`、`document_id`、`document_revision_id`、`tree_id`、`document_sha256`、`tree_sha256`、`input_type`、`document_name`、`status="answer_ready"`、`summary_status="ready"`、`page_count`、`tree_payload` |
 
-`section_chunks` mapping：
+Query 先按 `current:{document_id}` 读取 current pointer，再按其中的 `document_revision_id` 读取对应 Revision。`tree_sha256` 是 `tree_payload` canonical JSON 的 SHA-256；Runtime 读取 Revision 时会重新计算并校验。`tree_record_id` 等于该 Revision 的逻辑 action `id`，用于显式表达指针目标。
 
-```json
-{
-  "mappings": {
-    "properties": {
-      "chunk_id": { "type": "keyword" },
-      "doc_id": { "type": "keyword" },
-      "section_id": { "type": "keyword" },
-      "node_id": { "type": "keyword" },
-      "chunk_index": { "type": "integer" },
-      "title": { "type": "text", "analyzer": "ik_max_word",
-                 "fields": { "keyword": { "type": "keyword" } } },
-      "title_path": { "type": "text", "analyzer": "ik_max_word",
-                      "fields": { "keyword": { "type": "keyword" } } },
-      "page_index": { "type": "integer" },
-      "chunk_text": { "type": "text", "analyzer": "ik_max_word" },
-      "search_text": { "type": "text", "analyzer": "ik_max_word" },
-      "token_count": { "type": "integer" },
-      "text_hash": { "type": "keyword" },
-      "embedding": { "type": "dense_vector", "dims": 1024,
-                     "index": true, "similarity": "cosine" },
-      "images": { "type": "object", "enabled": false }
-    }
-  }
-}
-```
+### 7.2 `document_pages`
 
-| 字段 | 必需 | 说明 |
+该数据集保存 PDF 的不可变物理页文本证据。Markdown Build 不写 page 记录，Revision 的 `page_count` 为 `0`。
+
+| 字段 | 类型 | 说明 |
 |---|---|---|
-| chunk_id | 是 | chunk 主键，DB 文档 `_id`；`{doc_id}#{node_id}#{chunk_index}` |
-| doc_id | 是 | 所属文档 ID |
-| section_id | 是 | 所属 section_id（关联 `document_sections.section_id`） |
-| node_id | 是 | 所属树节点 node_id |
-| chunk_index | 是 | 段内序号，从 `0`；同一 section 下 chunk 按它排序 |
-| title | 是 | 所属 section 标题 |
-| title_path | 是 | 所属 section 标题路径 |
-| page_index | 否 | 来源物理页码 |
-| chunk_text | 是 | **chunk 纯正文切片**（节点 `text` 按窗口切分） |
-| search_text | 是 | **检索增强文本**：`chunk_text` + 标题上下文；**embedding 向量用它生成**（不是 `chunk_text`），BM25 检索也用它 |
-| token_count | 是 | chunk token 数 |
-| text_hash | 是 | `chunk_text` 的 sha256，去重/一致性校验用 |
-| embedding | 是 | 向量；`dense_vector`，`dims` 在 `PUT` 索引 mapping 时定（须与所注入 embedding 模型实际维度一致）、`index=true`、`similarity=cosine` |
-| images | 否 | 关联图片元数据；`enabled:false` 不索引只存 |
+| `document_id` | str | 所属文档 ID |
+| `document_revision_id` | str | 锁定的 Revision ID |
+| `tree_id` | str | 与 Revision Tree 一致的树 ID |
+| `physical_page` | int | 从 `1` 开始、连续递增的物理页码 |
+| `text` | str | 该物理页的完整提取文本，可为空串 |
+| `text_sha256` | str | `text` 的 UTF-8 SHA-256；Query 读取时校验 |
+| `display_page` | int，可选 | 正整数展示页码；仅在 Build 产生有效物理页到展示页映射时写入 |
 
-> `embedding` 的 `dims` 在 `PUT` 索引 mapping 时定，不应在 SDK 契约中硬编码为 1024；建索引时须与所注入 embedding 模型实际维度一致。
+action `id` 为 `{document_revision_id}:{physical_page:08d}`。PDF Query 的 `read_pages` 按 `document_revision_id + physical_page` 检索，并同时校验 `document_id`、`tree_id` 和 `text_sha256`，不会重新打开原始 PDF。
 
-</details>
+### 7.3 `document_sections`
 
-### 7.3 写入语义：单次原子发布
+该数据集是 `tree_payload` 的先序扁平节点投影；每个树节点产生一条 Section 记录。标准 body 始终包含前三个 Revision 公共字段，再包含 Section 字段：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `document_id` | str | 所属文档 ID |
+| `document_revision_id` | str | 所属 Revision ID |
+| `tree_id` | str | 所属树 ID |
+| `section_id` | str | 由 `document_id + node_id` 稳定派生的 UUID |
+| `parent_id` | str \| None | 父 Section 的 `section_id`；根节点为 `None` |
+| `node_id` | str | `tree_payload` 中的节点 ID |
+| `title` | str | 节点标题 |
+| `depth` | int | 树深度，根节点为 `0` |
+| `summary` | str | 节点摘要；当前公共 SDK Build 要求摘要完成后发布 |
+| `title_path` | str | 从根到当前节点、以 ` > ` 连接的标题路径 |
+| `page_index` | int \| None | 节点来源页索引；Markdown 等无页语义时可为 `None` |
+| `text` | str | 节点自身正文，可为空串 |
+| `is_leaf` | bool | 是否没有子节点 |
+| `images` | list[Mapping] | 节点关联图片元数据；没有时为空列表 |
+| `content_segments` | list[Mapping] | 归属于该节点的精确文本片段；没有时为空列表。单个片段包含 `segment_id`、`node_id`、`segment_index`、`text`、`page_start`、`page_end`、`source_line_ids`、`source_span_ids`、`text_hash`、`single_line_over_limit`、`atomic_over_limit` |
+
+action `id` 为 `{document_revision_id}:{section_id}`。内部投影阶段使用的 `doc_id` 不会进入标准 body，跨四个数据集统一使用 `document_id`。
+
+### 7.4 `section_chunks`
+
+该数据集保存从有正文的 Section 派生出的检索 Chunk。当前公共 SDK 固定生成向量，因此每条标准 Chunk body 都包含 embedding 字段。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `document_id` | str | 所属文档 ID |
+| `document_revision_id` | str | 所属 Revision ID |
+| `tree_id` | str | 所属树 ID |
+| `chunk_id` | str | 由 `document_id + section_id + chunk_index` 稳定派生的 UUID |
+| `section_id` | str | 关联 `document_sections.section_id` |
+| `node_id` | str | 关联 `tree_payload` 节点 ID |
+| `chunk_index` | int | 同一 Section 内从 `0` 开始的分块序号 |
+| `title` | str | 所属 Section 标题 |
+| `title_path` | str | 所属 Section 标题路径 |
+| `page_index` | int \| None | 来源页索引 |
+| `chunk_text` | str | 节点正文切片 |
+| `search_text` | str | 由 `title_path`、必要时单独补充的 `title`、`chunk_text` 组成的上下文化检索文本，也是 embedding 输入 |
+| `token_count` | int | `chunk_text` 的 token 数 |
+| `text_hash` | str | `chunk_text` 的 SHA-256 |
+| `images` | list[Mapping] | Chunk 关联图片元数据；没有时为空列表 |
+| `embedding` | list[float] | `search_text` 的向量；物理向量类型及相似度由 DbClient 决定 |
+| `dimensions` | int | `embedding` 的正整数维度，同一 Build 内必须一致 |
+| `embedding_model` | str | 生成该向量的模型标识 |
+
+action `id` 为 `{document_revision_id}:{chunk_id}`。向量维度不在 SDK 中硬编码；DbClient 必须按实际 `dimensions` 建立物理向量索引，并在 `BulkReceipt` 中证明全部向量已发布且可检索。
+
+### 7.5 写入语义：单次原子发布
 
 一个 Build 只调用一次 `DbClient.bulk(actions)`。action stream 依次清理同一 Revision 的 page/section/chunk、写入不可变 Revision Tree 和投影记录，最后更新 current pointer。DbClient 必须全量提交或整体回滚；成功 receipt 至少包含 `acknowledged=True`、`errors=False`、`affected`，含向量时还要报告准确的 `published_vector_count` 与 `vector_searchable=True`。旧 Revision 不会按 `document_id` 自动删除。
 
-### 7.4 tree_payload 嵌套结构（★ 重要）
+### 7.6 `tree_payload` 嵌套结构
 
-`document_trees.tree_payload` 是一个 dict，外层是文档级元数据，`nodes` 是嵌套树节点列表：
+`document_trees` Revision 记录中的 `tree_payload` 是 KnowEdge 生成并消费的完整嵌套树。DbClient 应把它作为不透明 JSON 值无损存取，不应解析后重命名内部字段。
 
 外层字段：
 
 | 字段 | 类型 | 必需 | 说明 |
 |---|---|---|---|
-| nodes | list[dict] | 是 | 嵌套树节点列表；可有多棵子树（多个根节点） |
-| document_name | str | 否 | 文档名；`TreeResolver` 取它作 `document_name` 兜底 |
+| `doc_id` | str | 是 | 文档 ID；必须与 Revision body 的 `document_id` 一致 |
+| `result` | list[dict] | 是 | 当前 Build 产出的有序根节点列表；可包含多个根节点 |
+| `structure` | list[dict] | 兼容 | Runtime 可读取的兼容根节点字段；存在 `result` 时优先使用 `result` |
 | routing_profile | dict \| None | 否 | 路由策略；`TreeResolver` 从这里取喂 `LocalTreeDocument.routing_profile` |
 | display_page_by_physical_page | dict \| None | 否 | 物理页→展示页映射；`TreeResolver` 从这里取喂 provenance |
+| `content_segments` | list[dict] \| None | 否 | 精确片段 sidecar；发布 Section 时按 `node_id` 分组写入 `content_segments` |
 
 节点字段（`nodes` 列表元素，递归嵌套）：
 
@@ -1622,21 +1600,21 @@ DbClient 使用四个稳定逻辑数据集。这些名称不是物理表或索�
 |---|---|---|---|
 | node_id | str | 是 | 文档内先序编号（如 `0000`/`0001`），文档内唯一 |
 | title | str | 是 | 节点标题 |
-| summary | str | 是 | 节点摘要，可为空串 |
-| text | str | 是 | **节点正文**（agent `read_nodes` 读的就是它）；可为空串 |
+| summary | str | 是 | 非空节点摘要；当前公共 SDK 在发布前要求摘要就绪 |
+| text | str | 否 | **节点自身正文**（agent `read_nodes` 读取）；缺失时按空串处理 |
 | page_index | int \| None | 否 | 来源页码 |
 | start_index | int \| None | 否 | 文本起始索引 |
 | end_index | int \| None | 否 | 文本结束索引 |
-| nodes | list[dict] | 是 | 子节点列表（非叶子节点）；叶子节点为 `[]` |
+| nodes | list[dict] | 否 | 子节点列表；叶子节点可省略或为空列表 |
 
 示例（tree_payload 完整内容）：
 
 ```json
 {
-  "document_name": "WALMART_2024Q1_10Q.pdf",
+  "doc_id": "7f3c1a2e-8b4d-4e1f-9c2a-3b5d6e7f8a9b",
   "routing_profile": {"strategy": "auto"},
   "display_page_by_physical_page": {"1": 1, "2": 2},
-  "nodes": [
+  "result": [
     {
       "node_id": "0000",
       "title": "2024年第一季度报告",
@@ -1667,7 +1645,7 @@ DbClient 使用四个稳定逻辑数据集。这些名称不是物理表或索�
 }
 ```
 
-> `tree_payload` 在 ES 里是 `object, enabled:false`——一个不透明 blob。下游 `DbClient` 实现只会把它当一个值传进传出，不应翻它内部重命名。`nodes` 内部结构（`node_id`/`title`/`summary`/`text`/`page_index`/`start_index`/`end_index`/`nodes`）由 KnowEdge 侧产出与 `TreeResolver` 消费，下游改了重建直接失败；下游可改的只有顶层存储字段名，这正是 `DbClient` wrapper 重命名能做的。
+> `tree_payload` 的 canonical JSON SHA-256 必须与 Revision body 的 `tree_sha256` 一致。DbClient 可以改变它在物理数据库中的列名或编码方式，但 `get()` 返回标准 Revision body 时必须恢复原始 mapping；内部字段发生增删、重排或类型变化都会导致完整性校验失败。
 
 ---
 
